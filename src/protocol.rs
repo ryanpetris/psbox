@@ -165,6 +165,8 @@ pub enum Response {
     Exited {
         code: Option<i32>,
         signal: Option<i32>,
+        /// The task's writable share sources, or why they could not be sent.
+        task_hosts: Result<Vec<String>, String>,
     },
     Done,
     Status(Status),
@@ -224,6 +226,23 @@ pub fn send<T: Serialize>(sock: &Seqpacket, msg: &T, fds: &[BorrowedFd<'_>]) -> 
     sock.send(&data, fds)
 }
 
+/// Reports the exit status even if the list of task shares exceeds a packet.
+pub fn send_exit(sock: &Seqpacket, code: Option<i32>, signal: Option<i32>, task_hosts: &[String]) -> io::Result<()> {
+    let response = |task_hosts| Response::Exited {
+        code,
+        signal,
+        task_hosts,
+    };
+    match send(sock, &response(Ok(task_hosts.to_vec())), &[]) {
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput || e.raw_os_error() == Some(libc::EMSGSIZE) => send(
+            sock,
+            &response(Err("the task's writable share list is too large".into())),
+            &[],
+        ),
+        r => r,
+    }
+}
+
 /// Receives one message. `Ok(None)` means the peer closed the connection.
 pub fn recv<T: DeserializeOwned>(sock: &Seqpacket) -> io::Result<Option<(T, Vec<OwnedFd>)>> {
     let mut buf = vec![0u8; MAX_MESSAGE];
@@ -237,6 +256,61 @@ pub fn recv<T: DeserializeOwned>(sock: &Seqpacket) -> io::Result<Option<(T, Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_reports_task_shares_or_a_size_warning_without_losing_status() {
+        let (a, b) = Seqpacket::pair().unwrap();
+        let hosts = vec!["/srv/share".to_string()];
+        send_exit(&a, Some(7), None, &hosts).unwrap();
+        assert!(matches!(
+            recv::<Response>(&b).unwrap().unwrap().0,
+            Response::Exited { code: Some(7), signal: None, task_hosts: Ok(sent) } if sent == hosts
+        ));
+
+        let hosts = vec![format!("/{}", "x".repeat(MAX_MESSAGE))];
+        send_exit(&a, None, Some(libc::SIGTERM), &hosts).unwrap();
+        assert!(matches!(
+            recv::<Response>(&b).unwrap().unwrap().0,
+            Response::Exited { code: None, signal: Some(libc::SIGTERM), task_hosts: Err(why) } if why.contains("too large")
+        ));
+    }
+
+    #[test]
+    fn exit_keeps_status_when_the_socket_rejects_the_packet_size() {
+        use std::os::fd::AsRawFd;
+
+        let (a, b) = Seqpacket::pair().unwrap();
+        let size: libc::c_int = 4096;
+        // SAFETY: setsockopt reads a c_int from a pointer valid for the call.
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    a.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&raw const size).cast(),
+                    std::mem::size_of_val(&size) as libc::socklen_t,
+                )
+            },
+            0
+        );
+        let hosts = vec![format!("/{}", "x".repeat(MAX_MESSAGE / 2))];
+        let response = Response::Exited {
+            code: Some(17),
+            signal: None,
+            task_hosts: Ok(hosts.clone()),
+        };
+        assert_eq!(
+            send(&a, &response, &[]).unwrap_err().raw_os_error(),
+            Some(libc::EMSGSIZE)
+        );
+
+        send_exit(&a, Some(17), None, &hosts).unwrap();
+        assert!(matches!(
+            recv::<Response>(&b).unwrap().unwrap().0,
+            Response::Exited { code: Some(17), signal: None, task_hosts: Err(why) } if why.contains("too large")
+        ));
+    }
 
     #[test]
     fn hotplug_gaps_need_node_classes_and_name_the_first_cause() {

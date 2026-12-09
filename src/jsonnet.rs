@@ -82,7 +82,7 @@ pub struct LoadedFile {
 pub struct Evaluation {
     /// The composed config.
     pub config: serde_json::Value,
-    /// Each task's config, by task name.
+    /// Each task's config, without the sandbox's app and task tables.
     pub tasks: BTreeMap<String, serde_json::Value>,
     /// Every file read.
     pub files: Vec<LoadedFile>,
@@ -566,6 +566,15 @@ fn run<'p>(
         );
         let task = load!(format!("<psbox task {name}>"), None, source.into_bytes(), true);
         let value = eval!(program.eval_value(&task, state));
+        // Keep the full object for Jsonnet evaluation, where its fields can
+        // refer to each other. Rust validates the app and task tables once,
+        // in the sandbox's config.
+        let value = if let Some(mut fields) = value.to_object() {
+            fields.retain(|(key, _)| !matches!(key.value(), "app" | "task"));
+            program.make_object(&fields)
+        } else {
+            value
+        };
         tasks.insert(name, manifest(program, state, &value)?);
     }
 
@@ -695,17 +704,56 @@ mod tests {
 
     #[test]
     fn tasks_apply_overrides_inside_jsonnet() {
-        let e = evaluate(&input(vec![snippet(
-            "{ mount+: { bin: { source: '/b', mode: 'overlay' }, keep: { source: '/k' } },
-               task+: { update: { run: ['u'], overrides: { mount+: { bin+: { mode: 'read-write' } }, display: null } } } }",
-        )]))
+        let e = evaluate(&input(vec![
+            snippet("{ environment+: { PREFIX: 'base' } }"),
+            snippet(
+                "{ local tool = self.app.tool.run[0],
+                   environment+: { COMMANDS: super.PREFIX + ' ' + tool + ' ' + $.task.helper.run[0] },
+                   mount+: { bin: { source: '/b', mode: 'overlay' }, keep: { source: '/k' } },
+                   app+: { tool: { run: [if $.display == null then 'headless' else 'tool'],
+                                   keys: if $.display == null then function() null else {} } },
+                   task+: { update: { run: ['u'], overrides: {
+                              mount+: { bin+: { mode: 'read-write' } }, display: null,
+                            } },
+                            helper: { run: ['helper'] } } }",
+            ),
+        ]))
         .unwrap();
         let t = &e.tasks["update"];
         assert_eq!(t["mount"]["bin"]["mode"], "read-write");
         assert_eq!(t["mount"]["bin"]["source"], "/b");
         assert_eq!(t["mount"]["keep"]["source"], "/k");
         assert!(t["display"].is_null());
+        assert_eq!(t["environment"]["COMMANDS"], "base headless helper");
+        assert!(t.get("app").is_none() && t.get("task").is_none());
+        assert_eq!(e.config["app"]["tool"]["run"][0], "tool");
+        assert_eq!(e.config["task"]["update"]["run"][0], "u");
         assert_eq!(e.config["mount"]["bin"]["mode"], "overlay");
+    }
+
+    #[test]
+    fn tasks_still_check_hidden_fields_in_inherited_tables() {
+        let error = eval(
+            "{ app+: { tool: if $.display == null then { run:: ['tool'] } else { run: ['tool'] } },
+               task+: { update: { run: ['u'], overrides: { display: null } } } }",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("hidden fields never reach psbox: app.tool.run"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn library_for_task_keeps_the_full_config() {
+        let config = eval(
+            "local psbox = import 'psbox';
+             psbox.forTask(psbox.compose([{ app+: { tool: { run: ['tool'] } },
+                                           task+: { t: { run: ['t'] } } }]), 't')",
+        )
+        .unwrap();
+        assert_eq!(config["app"]["tool"]["run"][0], "tool");
+        assert_eq!(config["task"]["t"]["run"][0], "t");
     }
 
     #[test]
@@ -780,6 +828,17 @@ mod tests {
         std::fs::write(&main, "import 'writable/w.libsonnet'").unwrap();
         let mut i = input(vec![Layer::File(main.clone())]);
         i.forbidden = vec![dir.join("writable")];
+        let f = evaluate(&i).unwrap_err();
+        assert!(format!("{:?}", f.problem).contains("which the sandbox can write"));
+
+        std::fs::write(
+            &main,
+            "{ app+: { tool: { run: [if $.display == null then importstr 'writable/w.libsonnet' else 'tool'] } },
+               task+: { update: { run: ['u'], overrides: { display: null } } } }",
+        )
+        .unwrap();
+        let e = evaluate(&input(vec![Layer::File(main.clone())])).unwrap();
+        assert!(check_files(&e.files, &i.forbidden).is_err());
         let f = evaluate(&i).unwrap_err();
         assert!(format!("{:?}", f.problem).contains("which the sandbox can write"));
 

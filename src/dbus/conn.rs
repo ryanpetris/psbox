@@ -191,25 +191,25 @@ impl Conn {
                 let prefix: [u8; 16] = st.buf[..16].try_into().expect("16 bytes");
                 let total = frame_len(&prefix).map_err(|e| invalid(e.to_string()))?;
                 if st.buf.len() >= total {
-                    let raw: Vec<u8> = st.buf.drain(..total).collect();
                     // The header names the descriptors that came with the
                     // message, so they can be taken (or dropped) even when
                     // the body cannot be decoded.
-                    let (header, _) = Message::parse_header(&raw).map_err(|e| invalid(e.to_string()))?;
-                    let n = header.unix_fds as usize;
+                    let (mut msg, big) =
+                        Message::parse_header(st.buf.drain(..total).as_slice()).map_err(|e| invalid(e.to_string()))?;
+                    let n = msg.unix_fds as usize;
                     if st.fds.len() < n {
                         return Err(invalid("message references missing descriptors"));
                     }
                     let fds: Vec<OwnedFd> = st.fds.drain(..n).collect();
-                    return match Message::parse(&raw) {
-                        Ok(msg) => Ok((msg, fds)),
+                    return match msg.normalize_body(big) {
+                        Ok(()) => Ok((msg, fds)),
                         Err(e) => Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             Undecodable {
                                 message: Message {
                                     body: Vec::new(),
                                     signature: String::new(),
-                                    ..header
+                                    ..msg
                                 },
                                 reason: e.to_string(),
                             },
@@ -432,6 +432,9 @@ fn recvmsg(sock: &OwnedFd, buf: &mut Vec<u8>, fds: &mut VecDeque<OwnedFd>) -> io
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
 
     #[test]
     fn an_undecodable_message_leaves_the_connection_usable() {
@@ -459,24 +462,29 @@ mod tests {
             deadline: None,
         };
 
-        // A big-endian call whose body claims to be a string but is not,
-        // then a good one.
-        let mut bytes = message::big_endian_call(1000, 5);
-        let sig_at = bytes
-            .windows(3)
-            .position(|w| w == [1, b'u', 0])
-            .expect("signature field");
-        bytes[sig_at + 1] = b's';
-        let good = Message::method_call("d.e", "/p", "i.f", "ok", &[Value::U32(1)]);
-        bytes.extend(good.encode(6));
-        write_all(&theirs, &bytes).unwrap();
+        let mut bad = Message::method_call("d.e", "/p", "i.f", "bad", &[Value::U32(1000)]);
+        bad.signature = "s".into();
+        bad.unix_fds = 1;
+        let mut bytes = bad.encode(5);
+        bytes.extend(message::big_endian_call(0x01020304, 6));
+        let (mut peer, sent) = UnixStream::pair().unwrap();
+        assert_eq!(sendmsg(&theirs, &bytes, &[sent.as_fd()]).unwrap(), bytes.len());
+        drop(sent);
 
         let e = conn.recv().unwrap_err();
         let u = Undecodable::of(&e).expect("undecodable");
         assert_eq!(u.message.serial, 5);
-        let (msg, _) = conn.recv().unwrap();
+        assert_eq!(u.message.member.as_deref(), Some("bad"));
+        assert_eq!(u.message.unix_fds, 1);
+        assert!(u.message.signature.is_empty());
+        assert!(u.message.body.is_empty());
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+
+        let (msg, fds) = conn.recv().unwrap();
         assert_eq!(msg.serial, 6);
-        assert_eq!(msg.member.as_deref(), Some("ok"));
+        assert_eq!(msg.args().unwrap(), [Value::U32(0x01020304)]);
+        assert!(fds.is_empty());
     }
 
     #[test]

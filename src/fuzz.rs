@@ -13,10 +13,21 @@ pub fn config(data: &[u8]) {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) else {
         return;
     };
-    let tasks: std::collections::BTreeMap<String, serde_json::Value> = value
+    let tasks = value
         .get("task")
         .and_then(|t| t.as_object())
-        .map(|t| t.iter().map(|(k, _)| (k.clone(), value.clone())).collect())
+        .map(|t| {
+            let mut inherited = value.clone();
+            let config = inherited
+                .as_object_mut()
+                .expect("a config with a task table is an object");
+            config.remove("app");
+            config.remove("task");
+            t.iter()
+                .filter(|(_, v)| v.is_object())
+                .map(|(k, _)| (k.clone(), inherited.clone()))
+                .collect()
+        })
         .unwrap_or_default();
     let host_entry = |id: &str| id == "app";
     let ctx = crate::spec::Context {

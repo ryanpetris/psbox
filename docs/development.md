@@ -92,7 +92,7 @@ systemctl --user unset-environment WAYLAND_DISPLAY PSBOX_HOST_BUS
 
 ## Verified behavior
 
-Verified on Linux 7.2 with GNOME, beyond the unit tests:
+Verified beyond the unit tests on Linux 7.2 with GNOME, unless an entry notes another environment:
 
 | Area | Result |
 | --- | --- |
@@ -147,6 +147,7 @@ Verified on Linux 7.2 with GNOME, beyond the unit tests:
 | `psbox open-uri` with `dbus.mode` `portal` and `host`: waits for the portal's `Response`, exit status 0 when the link opened and 1 otherwise | Works |
 | Portal methods from inside a sandbox: `Settings.ReadOne`, `OpenURI.SchemeSupported`, `NetworkMonitor.GetConnectivity`, a property read; an unlisted `Settings.Write` | Forwarded; the unlisted method refused and logged |
 | `psbox check` on Linux 7.2 | Kernel and user namespaces reported from the real kernel and a real namespace |
+| Task removed from config while running (Linux 7.3) | Running instance's existing overlay still refreshes; nonzero exit status preserved |
 
 ## Host checklist
 

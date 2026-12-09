@@ -48,9 +48,9 @@ local psbox = import 'psbox';
   there" means something: `home`, `dbus`, `network`, `display`,
   `xwayland`, and the entries of `mount`, `app`, `task`, and
   `environment`. Turning a removed section back on means writing it out
-  again, for example `dbus: psbox.defaults.dbus + { mode: 'host' }`.
-  Jsonnet cannot merge into a `null`: after a profile's `dbus: null`, write
-  `dbus: { ... }`, not `dbus+: { ... }`.
+  again, for example `dbus: { mode: 'host' }`. Jsonnet cannot merge into a
+  `null`: after a profile's `dbus: null`, write `dbus: { ... }`, not
+  `dbus+: { ... }`.
 - A present section is on, with its defaults filled in for the keys it
   leaves out. Keys that only apply to another mode are errors (such as
   `path` with a temporary home), as are unknown keys and wrong types.
@@ -74,7 +74,7 @@ evaluated:
 | `psbox.path([segments])` | Joins segments with `/` (see [Paths](#paths)) |
 | `psbox.mount.readWrite(source, destination=, optional=, create=)` | A complete read-write mount; also `readOnly` and `overlay`, and `empty(destination)` |
 | `psbox.devices.none` | Every device class off |
-| `psbox.defaults.<section>` | A section's full default |
+| `psbox.defaults.<section>` | A section's full default for its default mode; use a fresh object when selecting a mode with different permitted keys |
 | `psbox.profiles.<name>` | A built-in profile |
 
 Plain objects are equally valid: `psbox.mount.readOnly('/srv/games')` is
@@ -493,8 +493,9 @@ replaces such files and removes those no longer configured (including psbox
 files without an `@sandbox` line), and never touches other files. A sandbox
 whose config fails to load keeps its files, and so does an entry that
 cannot be built. When two sandboxes claim the same file, the sandbox whose
-name sorts first gets it and `install` warns about the other. An entry with
-the same id as a host one takes its place in menus and at login.
+name sorts first owns it even if its entry fails to build, and `install`
+warns about the other. An entry with the same id as a host one takes its
+place in menus and at login.
 
 GNOME matches X11 windows by their X class, which must appear as
 `StartupWMClass` in the entry for the window to group under it.

@@ -55,8 +55,8 @@ function(ctx) {
     none: { gpu: false, audio: false, camera: false, gamepad: false, 'security-key': false, alsa: false, usb: [] },
   },
 
-  // The full default of each section, for writing one out again after a
-  // profile removed it: `dbus: psbox.defaults.dbus + { mode: 'host' }`.
+  // The full defaults for each section. To restore D-Bus in host mode after
+  // a profile sets `dbus: null`, write `dbus: { mode: 'host' }`.
   defaults:: {
     sandbox: { 'idle-timeout': 60, '32-bit': false },
     home:

@@ -344,19 +344,21 @@ pub fn task(sandbox: &str, task: &str, args: Vec<String>, create_dirs: bool) -> 
         sandbox: sandbox.into(),
         task: task.into(),
     };
-    let code = client::run(&id, None, args, false, create_dirs)?;
-    if let Err(e) = refresh_after_task(sandbox, task) {
+    let exit = client::run(&id, None, args, false, create_dirs)?;
+    let refresh = exit
+        .task_hosts
+        .map_err(anyhow::Error::msg)
+        .and_then(|hosts| refresh_after_task(sandbox, hosts));
+    if let Err(e) = refresh {
         ui::warning(format!(
             "running instances of {sandbox} may not show what the task changed ({e:#}); {} restarts them",
             ui::code(format!("psbox stop {sandbox}"))
         ));
     }
-    Ok(code)
+    Ok(exit.code)
 }
 
-fn refresh_after_task(sandbox: &str, task: &str) -> Result<()> {
-    let host = HostEnv::from_process()?;
-    let hosts = writable_hosts(&Spec::load(sandbox, &host)?, task);
+fn refresh_after_task(sandbox: &str, hosts: Vec<String>) -> Result<()> {
     if hosts.is_empty() {
         return Ok(());
     }
@@ -379,26 +381,6 @@ fn refresh_after_task(sandbox: &str, task: &str) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// The host paths a task can write through its mounts, with symlinks
-/// resolved: running instances refresh the overlays whose source overlaps
-/// one of them.
-fn writable_hosts(spec: &Spec, task: &str) -> Vec<String> {
-    let Some(t) = spec.task.get(task) else {
-        return Vec::new();
-    };
-    let sources: Vec<PathBuf> = t
-        .spec
-        .mount
-        .values()
-        .filter(|m| m.mode == MountMode::ReadWrite)
-        .filter_map(|m| m.source.clone())
-        .collect();
-    crate::spec::canonical(&sources)
-        .into_iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect()
 }
 
 pub fn stop(id: &Identity) -> Result<i32> {

@@ -79,8 +79,8 @@ pub struct Generation {
     /// Things worth knowing that leave nothing out, as (sandbox, config
     /// entry, note).
     pub notes: Vec<(String, String, String)>,
-    /// Paths of entries that could not be built, or that another sandbox
-    /// claims; installed files there are kept.
+    /// Paths excluded from stale-entry cleanup because an entry failed to
+    /// build or lost a claim.
     pub failed: Vec<PathBuf>,
 }
 
@@ -88,11 +88,15 @@ pub struct Generation {
 /// a psbox file without an `@sandbox` line, else the sandbox it names.
 pub fn owner(path: &Path) -> Option<Option<String>> {
     let text = fs::read_to_string(path).ok()?;
+    generated_owner(&text).map(|name| name.map(String::from))
+}
+
+fn generated_owner(text: &str) -> Option<Option<&str>> {
     let mut lines = text.lines();
     if lines.next() != Some(GENERATOR_MARKER) {
         return None;
     }
-    Some(lines.next().and_then(|l| l.strip_prefix(SANDBOX_TAG)).map(String::from))
+    Some(lines.next().and_then(|l| l.strip_prefix(SANDBOX_TAG)))
 }
 
 fn is_generated(path: &Path) -> bool {
@@ -221,13 +225,11 @@ fn build(source: &Source<'_>, target: &Target<'_>) -> Result<Entry> {
 }
 
 /// Generates every configured entry, from sandboxes in name order: when two
-/// claim one file, the first gets it. Entries are independent: one that
-/// cannot be built is reported and skipped.
+/// claim one file, the first keeps its claim even if the entry cannot be
+/// built. A failed entry does not stop other files from being generated.
 pub fn generate(sandboxes: &[(String, Spec)], dirs: &Dirs, psbox: &Path) -> Generation {
-    let mut out: Vec<Generated> = Vec::new();
-    let mut warnings = Vec::new();
-    let mut notes = Vec::new();
-    let mut failed = Vec::new();
+    let mut generation = Generation::default();
+    let mut claims = BTreeMap::new();
     let data_home: Vec<PathBuf> = dirs.applications.parent().map(Path::to_path_buf).into_iter().collect();
     let config_home: Vec<PathBuf> = dirs.autostart.parent().map(Path::to_path_buf).into_iter().collect();
     let apps: &Search = &[(&data_home, "applications"), (&dirs.data_dirs, "applications")];
@@ -240,48 +242,40 @@ pub fn generate(sandboxes: &[(String, Spec)], dirs: &Dirs, psbox: &Path) -> Gene
     let mut sorted: Vec<&(String, Spec)> = sandboxes.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, spec) in sorted {
-        let mut push = |path: PathBuf, r: Result<Entry>, what: String| match r {
-            Ok(entry) => {
-                if let Some(prev) = out.iter().find(|g| g.path == path) {
-                    warnings.push((
-                        name.clone(),
-                        what,
-                        format!(
-                            "{} also belongs to {}, whose name sorts first",
-                            crate::ui::tilde(&path),
-                            prev.sandbox
-                        ),
-                    ));
-                    failed.push(path);
-                } else {
-                    out.push(Generated {
-                        path,
-                        body: entry.render(name),
-                        sandbox: name.clone(),
-                    });
-                }
-            }
-            Err(e) => {
-                warnings.push((name.clone(), what, format!("{e:#}")));
-                failed.push(path);
-            }
-        };
         for (app_name, app) in &spec.app {
             let what = format!("app.{app_name}");
-            let dir = match app.kind() {
-                Kind::Application => &dirs.applications,
-                Kind::Autostart => &dirs.autostart,
-            };
-            let path = dir.join(format!("{}.desktop", app.id()));
-            match app {
-                AppSpec::Suppress { id, .. } => push(path, Ok(desktop::hidden(id)), what),
-                AppSpec::Application(a) if !a.has_entry() => notes.push((
+            if matches!(app, AppSpec::Application(a) if !a.has_entry()) {
+                generation.notes.push((
                     name.clone(),
                     what,
                     format!(
                         "no {app_name}.desktop to inherit, so the default app has no menu entry or portal identity; define app.{app_name} or set it to null"
                     ),
-                )),
+                ));
+                continue;
+            }
+
+            let dir = match app.kind() {
+                Kind::Application => &dirs.applications,
+                Kind::Autostart => &dirs.autostart,
+            };
+            let path = dir.join(format!("{}.desktop", app.id()));
+            if let Some(first) = claims.get(&path) {
+                generation.warnings.push((
+                    name.clone(),
+                    what,
+                    format!(
+                        "{} also belongs to {first}, whose name sorts first",
+                        crate::ui::tilde(&path)
+                    ),
+                ));
+                generation.failed.push(path);
+                continue;
+            }
+            claims.insert(path.clone(), name);
+
+            let entry = match app {
+                AppSpec::Suppress { id, .. } => Ok(desktop::hidden(id)),
                 AppSpec::Application(a) => {
                     let target = Target {
                         psbox,
@@ -296,7 +290,7 @@ pub fn generate(sandboxes: &[(String, Spec)], dirs: &Dirs, psbox: &Path) -> Gene
                         remove_arguments: &a.remove_arguments,
                         no_display: a.no_display,
                     };
-                    push(path, build(&source, &target), what);
+                    build(&source, &target)
                 }
                 AppSpec::Autostart(s) => {
                     let target = Target {
@@ -312,17 +306,23 @@ pub fn generate(sandboxes: &[(String, Spec)], dirs: &Dirs, psbox: &Path) -> Gene
                         remove_arguments: &s.remove_arguments,
                         no_display: None,
                     };
-                    push(path, build(&source, &target), what);
+                    build(&source, &target)
+                }
+            };
+            match entry {
+                Ok(entry) => generation.entries.push(Generated {
+                    path,
+                    body: entry.render(name),
+                    sandbox: name.clone(),
+                }),
+                Err(e) => {
+                    generation.warnings.push((name.clone(), what, format!("{e:#}")));
+                    generation.failed.push(path);
                 }
             }
         }
     }
-    Generation {
-        entries: out,
-        warnings,
-        notes,
-        failed,
-    }
+    generation
 }
 
 /// The sandbox, other than `sandbox`, whose installed application entry
@@ -409,20 +409,28 @@ pub fn apply(generation: &Generation, failed_sandboxes: &[String], dirs: &Dirs, 
                 continue;
             }
         };
-        match &existing {
-            Some(text) if *text == g.body => report.unchanged.push(g.path.clone()),
-            Some(text) if text.lines().next() != Some(GENERATOR_MARKER) => report.skipped.push(g.path.clone()),
-            _ => {
-                if !dry_run {
-                    let dir = g.path.parent().expect("entry paths have a parent");
-                    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-                    replace(&g.path, &g.body).with_context(|| format!("write {}", g.path.display()))?;
-                }
-                match existing {
-                    Some(_) => report.updated.push(g.path.clone()),
-                    None => report.added.push(g.path.clone()),
-                }
+        if let Some(text) = &existing {
+            if *text == g.body {
+                report.unchanged.push(g.path.clone());
+                continue;
             }
+            match generated_owner(text) {
+                None => {
+                    report.skipped.push(g.path.clone());
+                    continue;
+                }
+                Some(Some(sandbox)) if failed_sandboxes.iter().any(|failed| failed == sandbox) => continue,
+                Some(_) => {}
+            }
+        }
+        if !dry_run {
+            let dir = g.path.parent().expect("entry paths have a parent");
+            fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+            replace(&g.path, &g.body).with_context(|| format!("write {}", g.path.display()))?;
+        }
+        match existing {
+            Some(_) => report.updated.push(g.path.clone()),
+            None => report.added.push(g.path.clone()),
         }
     }
     for dir in [&dirs.applications, &dirs.autostart] {
@@ -788,6 +796,71 @@ mod tests {
             generation.warnings
         );
         assert!(generation.failed.contains(&shared));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_entry_keeps_its_claim() {
+        let (root, dirs) = setup("failed-entry");
+        let alpha = spec(
+            "alpha",
+            "{ app+: { web: { run: ['web'], id: 'shared', 'source-id': 'missing' } } }",
+            &[],
+        );
+        let beta = spec(
+            "beta",
+            "{ app+: { web: { run: ['web'], id: 'shared' }, separate: { run: ['other'] } } }",
+            &[],
+        );
+        let generation = generate(&[("beta".into(), beta), ("alpha".into(), alpha)], &dirs, psbox());
+        let shared = dirs.applications.join("shared.desktop");
+        let separate = dirs.applications.join("separate.desktop");
+        assert_eq!(generation.entries.len(), 1);
+        assert_eq!(generation.entries[0].path, separate);
+        assert_eq!(generation.warnings.len(), 2);
+        let ((winner, _, cause), (loser, _, conflict)) = (&generation.warnings[0], &generation.warnings[1]);
+        assert_eq!(winner, "alpha");
+        assert!(cause.contains("no host entry missing.desktop"), "{cause}");
+        assert_eq!(loser, "beta");
+        assert!(conflict.contains("also belongs to alpha"), "{conflict}");
+
+        fs::create_dir_all(&dirs.applications).unwrap();
+        let original = format!("{GENERATOR_MARKER}\n{SANDBOX_TAG}alpha\n[Desktop Entry]\nName=Original\n");
+        fs::write(&shared, &original).unwrap();
+        let report = apply(&generation, &[], &dirs, false).unwrap();
+        assert_eq!(report.added, [separate]);
+        assert!(report.updated.is_empty() && report.removed.is_empty());
+        assert_eq!(fs::read_to_string(&shared).unwrap(), original);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_configs_launcher_is_not_replaced() {
+        let (root, dirs) = setup("failed-config");
+        let beta = spec(
+            "beta",
+            "{ app+: { web: { run: ['web'], id: 'shared' }, separate: { run: ['other'] } } }",
+            &[],
+        );
+        let generation = generate(&[("beta".into(), beta)], &dirs, psbox());
+        let shared = dirs.applications.join("shared.desktop");
+        let separate = dirs.applications.join("separate.desktop");
+        fs::create_dir_all(&dirs.applications).unwrap();
+        let original = format!("{GENERATOR_MARKER}\n{SANDBOX_TAG}alpha\n[Desktop Entry]\nName=Original\n");
+        fs::write(&shared, &original).unwrap();
+
+        let failed = ["alpha".into()];
+        let dry = apply(&generation, &failed, &dirs, true).unwrap();
+        assert!(!separate.exists());
+        assert_eq!(fs::read_to_string(&shared).unwrap(), original);
+        assert_eq!(dry.added, [separate]);
+        assert!(dry.updated.is_empty() && dry.removed.is_empty() && dry.skipped.is_empty());
+        assert_eq!(apply(&generation, &failed, &dirs, false).unwrap(), dry);
+        assert_eq!(fs::read_to_string(&shared).unwrap(), original);
+
+        let report = apply(&generation, &[], &dirs, false).unwrap();
+        assert_eq!(owner(&shared), Some(Some("beta".into())));
+        assert_eq!(report.updated, [shared]);
         fs::remove_dir_all(&root).unwrap();
     }
 

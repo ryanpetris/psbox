@@ -136,14 +136,21 @@ impl Message {
 
     /// Parses one complete message, checking that its body decodes and
     /// converting a big-endian body to little-endian.
+    #[cfg(any(test, fuzzing))]
     pub fn parse(buf: &[u8]) -> Result<Self, DecodeError> {
         let (mut m, big) = Self::parse_header(buf)?;
-        let args = decode_body(&m.signature, &m.body, big)?;
+        m.normalize_body(big)?;
+        Ok(m)
+    }
+
+    /// Validates a wire body and converts it to little-endian if needed.
+    pub fn normalize_body(&mut self, big: bool) -> Result<(), DecodeError> {
+        let args = decode_body(&self.signature, &self.body, big)?;
         if big {
             let (_, body) = encode_body(&args);
-            m.body = body;
+            self.body = body;
         }
-        Ok(m)
+        Ok(())
     }
 
     /// Parses the header of one complete message, leaving the body in its

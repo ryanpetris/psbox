@@ -369,7 +369,7 @@ fn dispatch(cmd: Cmd) -> Result<i32> {
             exec,
             create_dirs,
             args,
-        } => client::run(&target.identity(), app, args, exec, create_dirs),
+        } => client::run(&target.identity(), app, args, exec, create_dirs).map(|exit| exit.code),
         Cmd::Task {
             sandbox,
             task,

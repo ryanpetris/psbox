@@ -358,6 +358,23 @@ pub fn clone_tree_fd(fd: BorrowedFd<'_>, recursive: bool) -> io::Result<OwnedFd>
     Ok(owned(fd))
 }
 
+/// Creates a detached recursive bind and reports the kind of mount point it needs.
+pub fn bind_tree(source: OwnedFd, ro: bool) -> io::Result<(OwnedFd, PointKind)> {
+    let source = std::fs::File::from(source);
+    let kind = if source.metadata()?.is_dir() {
+        PointKind::Dir
+    } else {
+        PointKind::File
+    };
+    let tree = clone_tree_fd(source.as_fd(), true)?;
+    let mut attrs = MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV;
+    if ro {
+        attrs |= MOUNT_ATTR_RDONLY;
+    }
+    set_attr_fd(tree.as_fd(), true, attrs, 0)?;
+    Ok((tree, kind))
+}
+
 /// Creates the directory `path` and its missing parents. Beneath `guard`
 /// (see [`open_source`]) each component is created without following
 /// symlinks; elsewhere this is `create_dir_all`.

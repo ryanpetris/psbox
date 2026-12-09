@@ -1,6 +1,7 @@
 //! Client side: connect to (or start) a sandbox and run requests.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::plan::{HostEnv, Identity, Plan};
+use crate::plan::{HostEnv, Identity, Plan, client_env_allowed};
 use crate::protocol::{self, Hotplug, NoIdentity, Request, Response, Unidentified};
 use crate::spec::Spec;
 use crate::sys::cvt_int;
@@ -125,7 +126,7 @@ pub fn sandbox(settings: &Settings, argv: Vec<String>, create_dirs: bool) -> Res
     let r = run(&id, None, argv, true, false);
     let _ = fs::remove_file(&path);
     let _ = Systemd::connect().and_then(|s| s.stop(&systemd::socket_unit(&id.key())));
-    r
+    r.map(|exit| exit.code)
 }
 
 fn random_id() -> Result<String> {
@@ -150,13 +151,27 @@ fn recv(conn: &Seqpacket, id: &Identity) -> Result<Option<(Response, Vec<OwnedFd
     }
 }
 
-/// Runs an app in the sandbox and returns the exit code to use.
-pub fn run(id: &Identity, app: Option<String>, args: Vec<String>, exec: bool, create_dirs: bool) -> Result<i32> {
+pub struct Completed {
+    pub code: i32,
+    pub task_hosts: Result<Vec<String>, String>,
+}
+
+fn client_env(vars: impl IntoIterator<Item = (OsString, OsString)>) -> BTreeMap<String, String> {
+    vars.into_iter()
+        .filter_map(|(k, v)| {
+            Some((
+                k.into_string().ok().filter(|k| client_env_allowed(k))?,
+                v.into_string().ok()?,
+            ))
+        })
+        .collect()
+}
+
+/// Runs an app in the sandbox and returns its exit code and any task shares.
+pub fn run(id: &Identity, app: Option<String>, args: Vec<String>, exec: bool, create_dirs: bool) -> Result<Completed> {
     let host = HostEnv::from_process()?;
     let conn = connect_or_start(&host, id, create_dirs)?;
-    let env: BTreeMap<String, String> = std::env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .collect();
+    let env = client_env(std::env::vars_os());
     // The request is JSON, so a directory that is not UTF-8 is not sent.
     let cwd = std::env::current_dir()
         .ok()
@@ -236,8 +251,18 @@ pub fn run(id: &Identity, app: Option<String>, args: Vec<String>, exec: bool, cr
                         ));
                     }
                 }
-                Some((Response::Exited { code, signal }, _)) => {
-                    return Ok(code.unwrap_or_else(|| 128 + signal.unwrap_or(0)));
+                Some((
+                    Response::Exited {
+                        code,
+                        signal,
+                        task_hosts,
+                    },
+                    _,
+                )) => {
+                    return Ok(Completed {
+                        code: code.unwrap_or_else(|| 128 + signal.unwrap_or(0)),
+                        task_hosts,
+                    });
                 }
                 Some((Response::Error { message }, _)) => bail!("{message}"),
                 Some((other, _)) => bail!("unexpected response {other:?}"),
@@ -342,6 +367,40 @@ pub fn request(id: &Identity, req: Request) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn spawn_sends_only_allowed_utf8_environment() {
+        let env = client_env([
+            ("TERM".into(), "xterm".into()),
+            ("LC_TIME".into(), "C".into()),
+            ("LANG".into(), OsString::from_vec(vec![0xff])),
+            (OsString::from_vec(b"LC_\xff".to_vec()), "ignored".into()),
+            ("SSH_AUTH_SOCK".into(), "socket".into()),
+            ("UNRELATED".into(), "x".repeat(protocol::MAX_MESSAGE).into()),
+        ]);
+        let (a, b) = Seqpacket::pair().unwrap();
+        protocol::send(
+            &a,
+            &Request::Spawn(protocol::Spawn {
+                app: None,
+                args: vec![],
+                env,
+                cwd: "/".into(),
+                exec: false,
+            }),
+            &[],
+        )
+        .unwrap();
+        let (request, _) = protocol::recv::<Request>(&b).unwrap().unwrap();
+        let Request::Spawn(spawn) = request else {
+            panic!("expected a spawn request");
+        };
+        assert_eq!(
+            spawn.env,
+            BTreeMap::from([("LC_TIME".into(), "C".into()), ("TERM".into(), "xterm".into())])
+        );
+    }
 
     #[test]
     fn unreadable_response_means_an_older_supervisor() {

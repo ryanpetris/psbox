@@ -2014,6 +2014,25 @@ mod tests {
     }
 
     #[test]
+    fn library_defaults_match_validation() {
+        let implicit = parse("{ xwayland: {} }").unwrap();
+        let explicit = parse("(import 'psbox').defaults").unwrap();
+        assert_eq!(explicit, implicit);
+    }
+
+    #[test]
+    fn a_fresh_host_bus_section_replaces_a_null_profile_section() {
+        let s = parse("local profile = { dbus: null }; profile + { dbus: { mode: 'host' } }").unwrap();
+        assert_eq!(
+            s.dbus,
+            Some(Dbus {
+                mode: DbusMode::Host,
+                talk: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
     fn keys_for_another_mode_and_unknown_keys_are_errors() {
         let p = problems(
             "{ home: { mode: 'temporary', cache: 'persistent' }, dbus: { mode: 'host', talk: ['org.a.B'] },
@@ -2170,18 +2189,24 @@ mod tests {
         let p = problems(
             "{ task+: {
                  a: { run: ['a'], script: 'b' }, b: { run: ['b'], app: 'nope' },
-                 c: { run: ['c'], overrides: { app: {}, network: { mode: 'bogus' } } },
+                 c: { run: ['c'], overrides: { app: {}, task: {}, network: { mode: 'bogus' }, extra: {} } },
                  d: { run: ['d'], app: 'app', overrides: { dbus: null } },
+                 e: { run: ['e'], extra: true },
+                 f: { run: ['f'], overrides: 'bad' },
              } }",
         );
         assert!(has(&p, "task.a", "exactly one of run and script"), "{p:?}");
         assert!(has(&p, "task.b.app", "no application named nope"), "{p:?}");
         assert!(has(&p, "task.c.overrides.app", "can't override"), "{p:?}");
+        assert!(has(&p, "task.c.overrides.task", "can't override"), "{p:?}");
+        assert!(has(&p, "task.c (with overrides) extra", "unknown key"), "{p:?}");
         assert!(
             p.iter().any(|(k, _)| k == "task.c (with overrides) network.mode"),
             "{p:?}"
         );
         assert!(has(&p, "task.d.app", "needs a session bus"), "{p:?}");
+        assert!(has(&p, "task.e.extra", "unknown key"), "{p:?}");
+        assert!(has(&p, "task.f.overrides", "expected an object"), "{p:?}");
     }
 
     #[test]

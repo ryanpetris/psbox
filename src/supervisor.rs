@@ -84,6 +84,8 @@ struct Supervisor {
     forker: Forker,
     /// The current plan; replaced when the config changes live.
     plan: RwLock<Arc<Plan>>,
+    /// Writable share sources from the config this task started with.
+    task_hosts: Vec<String>,
     id: Identity,
     host: HostEnv,
     cg: Cgroups,
@@ -158,7 +160,7 @@ fn start(id: &Identity, listener: &Seqpacket) -> Result<()> {
     if !sys::cgroup::nsdelegate()? {
         bail!("cgroup v2 is mounted without nsdelegate, which psbox needs to keep each launch in its cgroup");
     }
-    let (plan, config_json) = match id {
+    let (plan, config_json, task_sources) = match id {
         Identity::Unnamed { .. } => {
             let path = host.settings_path(id);
             let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
@@ -167,11 +169,12 @@ fn start(id: &Identity, listener: &Seqpacket) -> Result<()> {
                 serde_json::from_str(&text).with_context(|| format!("{}", path.display()))?;
             let mut plan = Plan::build(id, &settings.spec()?, &host)?;
             plan.exec_identity = settings.app_id.clone();
-            (plan, text)
+            (plan, text, Vec::new())
         }
         Identity::Instance { .. } | Identity::Task { .. } => {
             let loaded = Spec::load_checked(id.sandbox(), &host, &[], None).map_err(|f| f.error)?;
-            (Plan::build(id, &loaded.spec, &host)?, loaded.json)
+            let plan = Plan::build(id, &loaded.spec, &host)?;
+            (plan, loaded.json, writable_task_sources(id, &loaded.spec))
         }
     };
     let name = plan.key.clone();
@@ -179,6 +182,10 @@ fn start(id: &Identity, listener: &Seqpacket) -> Result<()> {
         eprintln!("psbox[{name}]: created {}", dir.display());
     }
     plan.preflight(id, false)?;
+    let task_hosts = crate::spec::canonical(&task_sources)
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
     if plan.network_fallback {
         eprintln!("psbox[{name}]: pasta is not installed; using the host network instead of isolated networking");
     }
@@ -247,6 +254,7 @@ fn start(id: &Identity, listener: &Seqpacket) -> Result<()> {
     let sup = Arc::new(Supervisor {
         forker,
         plan: RwLock::new(Arc::new(plan)),
+        task_hosts,
         id: id.clone(),
         host,
         cg,
@@ -320,6 +328,19 @@ fn start(id: &Identity, listener: &Seqpacket) -> Result<()> {
             }
         });
     }
+}
+
+fn writable_task_sources(id: &Identity, spec: &Spec) -> Vec<PathBuf> {
+    let Identity::Task { task, .. } = id else {
+        return Vec::new();
+    };
+    spec.task
+        .get(task)
+        .into_iter()
+        .flat_map(|t| t.spec.mount.values())
+        .filter(|m| m.mode == MountMode::ReadWrite)
+        .filter_map(|m| m.source.clone())
+        .collect()
 }
 
 impl Supervisor {
@@ -585,7 +606,7 @@ impl Supervisor {
             Exit::Signal(s) => (None, Some(s)),
         };
         if attached {
-            let _ = protocol::send(conn, &Response::Exited { code, signal }, &[]);
+            let _ = protocol::send_exit(conn, code, signal, &self.task_hosts);
         }
         Ok(())
     }
@@ -892,14 +913,7 @@ impl Supervisor {
                     Err(e) if e.kind() == io::ErrorKind::NotFound && *optional => return Ok(None),
                     Err(e) => return Err(e).with_context(|| format!("source {}", src.display())),
                 };
-                let meta = fs::File::from(source.try_clone()?).metadata()?;
-                let tree = mount::clone_tree_fd(source.as_fd(), true)?;
-                let mut attrs = MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV;
-                if *ro {
-                    attrs |= MOUNT_ATTR_RDONLY;
-                }
-                mount::set_attr_fd(tree.as_fd(), true, attrs, 0)?;
-                let kind = if meta.is_dir() { PointKind::Dir } else { PointKind::File };
+                let (tree, kind) = mount::bind_tree(source, *ro)?;
                 Prepared {
                     tree,
                     dst: dst.clone(),
@@ -1439,14 +1453,7 @@ impl Supervisor {
             }
             Err(e) => return Err(e).with_context(|| format!("source {}", src.display())),
         };
-        let meta = fs::File::from(source.try_clone()?).metadata()?;
-        let tree = mount::clone_tree_fd(source.as_fd(), true)?;
-        let mut attrs = MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV;
-        if mode == MountMode::ReadOnly {
-            attrs |= MOUNT_ATTR_RDONLY;
-        }
-        mount::set_attr_fd(tree.as_fd(), true, attrs, 0)?;
-        Ok((tree, if meta.is_dir() { PointKind::Dir } else { PointKind::File }))
+        Ok(mount::bind_tree(source, mode == MountMode::ReadOnly)?)
     }
 
     fn umount(&self, at: &str) -> Result<()> {
@@ -1950,6 +1957,44 @@ impl gateway::Host for Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_refresh_sources_follow_its_mount_overrides() {
+        let spec = crate::spec::parse(
+            "{
+                home: { path: '/srv/home' },
+                mount+: {
+                    data: { source: '/srv/shared', mode: 'overlay' },
+                    extra: { source: '/srv/extra', mode: 'read-write' },
+                    view: { source: '/srv/view', mode: 'read-only' },
+                },
+                task+: {
+                    update: {
+                        run: ['update'],
+                        overrides: { mount+: {
+                            data+: { mode: 'read-write' },
+                            extra: null,
+                            maybe: { source: '/srv/maybe', mode: 'read-write', optional: true },
+                        } },
+                    },
+                },
+            }",
+        )
+        .unwrap();
+        let task = Identity::Task {
+            sandbox: "app".into(),
+            task: "update".into(),
+        };
+        assert_eq!(
+            writable_task_sources(&task, &spec),
+            [PathBuf::from("/srv/shared"), PathBuf::from("/srv/maybe")]
+        );
+        let instance = Identity::Instance {
+            sandbox: "app".into(),
+            instance: None,
+        };
+        assert!(writable_task_sources(&instance, &spec).is_empty());
+    }
 
     #[test]
     fn config_watch_follows_what_the_config_reads() {

@@ -75,7 +75,9 @@ psbox@<key>`.
 
 Clients and supervisors talk over the `SOCK_SEQPACKET` socket: one JSON
 message per packet, with file descriptors (the command's stdio) passed as
-`SCM_RIGHTS`.
+`SCM_RIGHTS`. A launch client sends only allowlisted environment variables
+(see [configuration.md](configuration.md#environment)), and the supervisor
+checks them on receipt.
 
 ## Plans and the startup check
 
@@ -121,11 +123,14 @@ when they first appear, and re-attached when their server creates them
 again, with `MOVE_MOUNT_BENEATH` so the swap is atomic.
 
 An overlay's upper and work directories live on a detached tmpfs that only
-the overlay holds. After a task, `psbox task` sends each running instance of
-the sandbox a refresh request naming the task's writable host directories;
-the supervisor builds a new overlay over each matching lower directory,
-attaches the mounts that belong beneath it inside that detached tree, and
-swaps the whole tree in the same way; if any part fails, nothing changes.
+the overlay holds. When a task finishes, its supervisor returns the writable
+share paths from the task's startup config, and `psbox task` sends those
+paths in a refresh request to each running instance of the sandbox. Each
+instance's supervisor refreshes its current overlays whose lower directories
+overlap those paths: each matching overlay is prepared in a detached tree
+with its child mounts, and either attached for the first time if optional
+and previously absent or swapped atomically for its existing tree. A failure
+to refresh one overlay does not stop the rest.
 
 ## Devices
 

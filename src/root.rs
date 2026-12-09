@@ -15,7 +15,7 @@ use crate::plan::{Mount, Plan};
 use crate::spec::Network;
 use crate::sys::fd::Seqpacket;
 use crate::sys::mount::{
-    FsContext, MOUNT_ATTR_NODEV, MOUNT_ATTR_NOSUID, MOUNT_ATTR_RDONLY, PointKind, attach, clone_tree, clone_tree_fd,
+    FsContext, MOUNT_ATTR_NODEV, MOUNT_ATTR_NOSUID, MOUNT_ATTR_RDONLY, PointKind, attach, bind_tree, clone_tree,
     make_point, open_dir, open_source, overlay, set_attr_fd, set_attr_path, tmpfs,
 };
 use crate::sys::ns;
@@ -182,14 +182,7 @@ fn bind(
         Err(e) if e.kind() == io::ErrorKind::NotFound && optional => return Ok(()),
         Err(e) => return Err(e).with_context(|| format!("source {}", src.display())),
     };
-    let meta = fs::File::from(source.try_clone()?).metadata()?;
-    let tree = clone_tree_fd(source.as_fd(), true)?;
-    let mut attrs = MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV;
-    if ro {
-        attrs |= MOUNT_ATTR_RDONLY;
-    }
-    set_attr_fd(tree.as_fd(), true, attrs, 0)?;
-    let kind = if meta.is_dir() { PointKind::Dir } else { PointKind::File };
+    let (tree, kind) = bind_tree(source, ro)?;
     attach(tree.as_fd(), make_point(root, rel(dst), kind)?.as_fd())?;
     Ok(())
 }
