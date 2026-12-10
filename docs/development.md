@@ -117,7 +117,7 @@ Verified beyond the unit tests on Linux 7.2 with GNOME, unless an entry notes an
 | GNOME app identity: GTK apps report their real app id and group under their desktop entries | Works |
 | Gateway: Settings, Inhibit, notifications (tagged with the app id), file chooser (a host file mounted at `$XDG_RUNTIME_DIR/doc/1/<name>`) | Work |
 | Gateway: `Background`, `DynamicLauncher`, `file://` in `OpenURI`, other bus names | Refused and logged |
-| Socket-activated supervisors: first start, concurrent first starts, idle stop, re-activation, `status`, `stop`, `stop --all` (including stray unnamed socket units) | Work |
+| Socket-activated supervisors: first start, concurrent first starts, idle stop, re-activation, `status`, `stop`, `stop --all` (including stray unnamed socket units) | Work; delayed stop returns failure while the service is still stopping and named reactivation works (in a real user manager via disposable test units) |
 | `psbox check <sandbox>`: the sandbox and its tasks checked without starting anything | Works |
 | `install` with a missing `sandboxes` directory (removes its entries) and with one that is unreadable or a file (an error, nothing changes) | Works |
 | Shares through symlinks (read-write, read-only, overlay, live mount); a symlink to a missing path reported | Works |

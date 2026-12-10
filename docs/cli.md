@@ -92,11 +92,13 @@ clients, live mounts, and published devices.
 made absolute against the current directory, and `~` against the home. File-chooser mounts and
 config changes use the same mechanism.
 
-`stop` stops a sandbox and returns once systemd sees the service gone.
-`stop --all` stops every running sandbox (instances, tasks, and unnamed
-ones) through systemd, so it also stops sandboxes still running an older
-psbox. It also removes socket units left by unnamed sandboxes whose client
-was killed before connecting. `status`, `mount`, `umount`, and `stop` never start a sandbox.
+`stop` stops a sandbox and confirms systemd has marked the service inactive
+or unloaded; if this cannot be confirmed it reports an error. `stop --all`
+stops every running sandbox (instances, tasks, and unnamed ones) through
+systemd, so it also stops sandboxes still running an older psbox. It waits
+for submitted unit jobs, reports individual failures, and removes socket
+units left by unnamed sandboxes whose client was killed before connecting.
+Named sockets remain usable. `status`, `mount`, `umount`, and `stop` never start a sandbox.
 
 ## Setup
 

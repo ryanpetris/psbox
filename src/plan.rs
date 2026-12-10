@@ -4,6 +4,7 @@
 //! is unit tested directly.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -40,12 +41,14 @@ pub struct HostEnv {
 
 /// The first executable called `name` on `PATH`.
 pub fn find_in_path(name: &str) -> Option<PathBuf> {
+    find_executable(name, &std::env::var_os("PATH")?)
+}
+
+fn find_executable(name: &str, path: &OsStr) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    std::env::var_os("PATH")?
-        .to_str()?
-        .split(':')
-        .filter(|d| !d.is_empty())
-        .map(|d| Path::new(d).join(name))
+    std::env::split_paths(path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(name))
         .find(|p| {
             p.metadata()
                 .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -1778,6 +1781,37 @@ mod tests {
         assert!(in_task("{}").unwrap().network_fallback);
         assert_eq!(in_task("{ network: { mode: 'isolated' } }").unwrap().problems.len(), 1);
         assert!(!in_task("{ network: { mode: 'host' } }").unwrap().network_fallback);
+    }
+
+    #[test]
+    fn network_finds_pasta_after_a_non_utf8_path_entry() {
+        use std::ffi::OsString;
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("psbox-pasta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let non_utf8 = dir.join(OsString::from_vec(b"bin-\xff".to_vec()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&non_utf8).unwrap();
+        std::fs::create_dir(&bin).unwrap();
+        let pasta = bin.join("pasta");
+        symlink(std::env::current_exe().unwrap(), &pasta).unwrap();
+
+        let path = std::env::join_paths([non_utf8, bin]).unwrap();
+        let found = find_executable("pasta", &path);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(found.as_ref(), Some(&pasta));
+
+        let host = HostEnv {
+            pasta: found.is_some(),
+            ..host()
+        };
+        for mode in ["automatic", "isolated"] {
+            let config = spec(&format!("{{ network: {{ mode: '{mode}' }} }}"));
+            let plan = Plan::build(&main("app"), &config, &host).unwrap();
+            assert_eq!((plan.network, plan.network_fallback), (Network::Isolated, false));
+            assert!(plan.problems.is_empty());
+        }
     }
 
     #[test]

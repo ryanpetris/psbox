@@ -385,14 +385,7 @@ fn refresh_after_task(sandbox: &str, hosts: Vec<String>) -> Result<()> {
 
 pub fn stop(id: &Identity) -> Result<i32> {
     client::request(id, Request::Stop)?;
-    // Wait for systemd to see the service go, so that a command right after
-    // this one does not activate the socket again.
-    let systemd = Systemd::connect()?;
-    let unit = systemd::service_unit(&id.key());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while systemd.is_up(&unit)? && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    Systemd::wait_inactive(&systemd::service_unit(&id.key()))?;
     ui::done(format!("stopped {}", paint(BOLD, id.describe())));
     Ok(0)
 }
@@ -402,55 +395,48 @@ pub fn stop(id: &Identity) -> Result<i32> {
 /// socket units too, as they are never started again.
 pub fn stop_all() -> Result<i32> {
     let systemd = Systemd::connect()?;
-    let units = systemd.active_units(&format!("{}*.service", systemd::UNIT_PREFIX))?;
+    let mut units = systemd.up_units(&[
+        &format!("{}*.service", systemd::UNIT_PREFIX),
+        &format!("{}sandbox.*.socket", systemd::UNIT_PREFIX),
+    ])?;
+    if units.is_empty() {
+        anstream::println!("no sandboxes are running");
+        return Ok(0);
+    }
+
+    // Stopping a required socket can also stop and unload its service.
+    units.sort_by_key(|unit| unit.ends_with(".socket"));
+    let describe = |base: &str| {
+        let key = base.strip_prefix(systemd::UNIT_PREFIX).unwrap_or(base);
+        Identity::from_key(key).map_or_else(|_| key.to_string(), |id| id.describe())
+    };
+    // A socket in the same snapshot as its service belongs to that sandbox.
+    let mut services: BTreeMap<_, _> = units
+        .iter()
+        .filter_map(|unit| unit.strip_suffix(".service").map(|base| (base, true)))
+        .collect();
     let mut code = 0;
-    let mut stopping = Vec::new();
-    for unit in units {
-        let key = unit
-            .strip_prefix(systemd::UNIT_PREFIX)
-            .and_then(|u| u.strip_suffix(".service"))
-            .unwrap_or(&unit)
-            .to_string();
-        let id = Identity::from_key(&key).ok();
-        let name = id.as_ref().map_or_else(|| key.clone(), Identity::describe);
-        let mut r = systemd.stop(&unit);
-        if r.is_ok() && matches!(id, Some(Identity::Unnamed { .. })) {
-            r = systemd.stop(&systemd::socket_unit(&key));
-        }
-        match r {
-            Ok(()) => stopping.push((unit, name)),
+    let mut cleared = 0;
+    for (unit, result) in systemd.stop_units(&units)? {
+        let base = unit.rsplit_once('.').map_or(unit, |(base, _)| base);
+        match result {
+            Ok(()) if !services.contains_key(base) => cleared += 1,
+            Ok(_) => {}
             Err(e) => {
+                let name = if let Some(stopped) = services.get_mut(base) {
+                    *stopped = false;
+                    describe(base)
+                } else {
+                    unit.to_string()
+                };
                 ui::error(&e.context(format!("couldn't stop {name}")));
                 code = 1;
             }
         }
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::time::Instant::now() < deadline && stopping.iter().any(|(unit, _)| systemd.is_up(unit).unwrap_or(false))
-    {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    for (unit, name) in &stopping {
-        if systemd.is_up(unit).unwrap_or(false) {
-            ui::error(&anyhow::anyhow!("{name} is still stopping after 5s"));
-            code = 1;
-        } else {
-            ui::done(format!("stopped {}", paint(BOLD, name)));
-        }
-    }
-
-    // An unnamed sandbox's socket unit outlives it when its client was
-    // killed between starting the unit and connecting; nothing else stops
-    // it, since unnamed sandboxes are never started again.
-    let strays = systemd.active_units(&format!("{}sandbox.*.socket", systemd::UNIT_PREFIX))?;
-    let mut cleared = 0;
-    for unit in strays {
-        match systemd.stop(&unit) {
-            Ok(()) => cleared += 1,
-            Err(e) => {
-                ui::error(&e.context(format!("couldn't stop {unit}")));
-                code = 1;
-            }
+    for (base, stopped) in services {
+        if stopped {
+            ui::done(format!("stopped {}", paint(BOLD, describe(base))));
         }
     }
     if cleared > 0 {
@@ -458,9 +444,6 @@ pub fn stop_all() -> Result<i32> {
             "removed {} left by unnamed sandboxes",
             ui::count(cleared, "socket unit")
         ));
-    }
-    if stopping.is_empty() && cleared == 0 && code == 0 {
-        anstream::println!("no sandboxes are running");
     }
     Ok(code)
 }

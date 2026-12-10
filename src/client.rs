@@ -6,7 +6,6 @@ use std::fs;
 use std::io::Write;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -41,20 +40,13 @@ fn connect_or_start(host: &HostEnv, id: &Identity, create_dirs: bool) -> Result<
         return Ok(s);
     }
     let unit = systemd::socket_unit(&id.key());
-    Systemd::connect()?.start(&unit).map_err(|e| {
+    Systemd::connect()?.start_and_wait(&unit).map_err(|e| {
         ui::with_fix(
             e.context(format!("couldn't start {unit}")),
             format!("{} shows what is missing", ui::code("psbox check")),
         )
     })?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match Seqpacket::connect(&path) {
-            Ok(s) => return Ok(s),
-            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => bail!("{unit} is not listening ({e})"),
-        }
-    }
+    Seqpacket::connect(&path).with_context(|| format!("{unit} is not listening"))
 }
 
 /// Named sandboxes need a valid config (and tasks a defined task) that

@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 /// The first line of every file psbox writes. Files without it are never
 /// changed or removed.
@@ -232,9 +232,34 @@ pub fn escape_list(items: &[String]) -> Result<String> {
     Ok(out)
 }
 
-/// Splits an `Exec` value into arguments, following the Desktop Entry
-/// specification's quoting rules.
-pub fn split_exec(value: &str) -> Result<Vec<String>> {
+/// Decodes a string value written as `escape` writes it. Any other escape
+/// is an error, as it is for GLib.
+fn unescape(value: &str) -> Result<String> {
+    let mut out = String::new();
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        out.push(match chars.next() {
+            Some('s') => ' ',
+            Some('n') => '\n',
+            Some('t') => '\t',
+            Some('r') => '\r',
+            Some('\\') => '\\',
+            Some(c) => bail!("invalid escape \\{c}"),
+            None => bail!("escape at the end of the value"),
+        });
+    }
+    Ok(out)
+}
+
+/// Splits an `Exec` value as it appears in the file into arguments: the
+/// string escapes are decoded first, then the Desktop Entry specification's
+/// quoting is removed. Field codes, including `%%`, stay as written.
+fn split_exec(value: &str) -> Result<Vec<String>> {
+    let value = unescape(value)?;
     let mut args = Vec::new();
     let mut cur = String::new();
     let mut have = false;
@@ -277,9 +302,12 @@ pub fn split_exec(value: &str) -> Result<Vec<String>> {
     Ok(args)
 }
 
-/// Joins arguments into an `Exec` value, quoting where needed.
-pub fn join_exec(args: &[String]) -> String {
-    args.iter()
+/// Joins arguments with field codes as written into an `Exec` value for
+/// the file: each argument quoted where needed, then the whole line escaped
+/// as a string value.
+fn join_exec(args: &[String]) -> Result<String> {
+    let line = args
+        .iter()
         .map(|a| {
             let needs = a.is_empty() || a.chars().any(|c| " \t\n\"'\\><~|&;$*?#()`".contains(c));
             if !needs {
@@ -296,15 +324,36 @@ pub fn join_exec(args: &[String]) -> String {
             q
         })
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    escape(&line)
 }
 
-/// Field codes like `%u`; never removed by `remove-args`.
-fn is_field_code(arg: &str) -> bool {
-    arg.len() == 2 && arg.starts_with('%')
+/// `arg` as a literal `Exec` argument: `%` doubled so nothing in it is
+/// taken as a field code.
+fn literal(arg: &str) -> String {
+    arg.replace('%', "%%")
 }
 
-/// The command line an `Exec` value runs inside the sandbox.
+/// A configured argument as an `Exec` argument. `%%` and the field codes
+/// the Desktop Entry specification defines stay as written; any other `%`
+/// is a literal percent sign and is doubled.
+fn configured(arg: &str) -> String {
+    let mut out = String::new();
+    let mut chars = arg.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c == '%' {
+            match chars.next_if(|n| "fFuUick%".contains(*n)) {
+                Some(code) => out.push(code),
+                None => out.push('%'),
+            }
+        }
+    }
+    out
+}
+
+/// The command line an `Exec` value runs inside the sandbox, with field
+/// codes as written.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Launch {
     /// A bare program name: run the sandbox command with these arguments.
@@ -313,13 +362,19 @@ pub enum Launch {
     Exec(Vec<String>),
 }
 
-/// Classifies and filters an `Exec` value.
+/// Classifies and filters an `Exec` value as it appears in the file.
 pub fn launch_for(exec: &str, remove_args: &[String]) -> Result<Launch> {
     let args = split_exec(exec)?;
     let Some(program) = args.first() else {
         bail!("empty Exec")
     };
-    let keep = |a: &&String| is_field_code(a) || !remove_args.contains(a);
+    let keep = |arg: &&String| {
+        if arg.split("%%").any(|part| part.contains('%')) {
+            return true;
+        }
+        let literal = arg.replace("%%", "%");
+        !remove_args.contains(&literal)
+    };
     if program == "env" || program.contains('/') {
         Ok(Launch::Exec(args.iter().filter(keep).cloned().collect()))
     } else {
@@ -335,25 +390,31 @@ pub struct Target<'a> {
 }
 
 impl Target<'_> {
-    /// `psbox run <sandbox> --app <app>`.
-    pub fn command(&self) -> Vec<String> {
-        vec![
-            self.psbox.to_string_lossy().into_owned(),
-            "run".into(),
-            self.sandbox.into(),
-            "--app".into(),
-            self.app.into(),
-        ]
+    /// The `Exec` value `psbox run <sandbox> --app <app>`, followed by
+    /// `rest` with field codes as written. GLib checks that the first
+    /// argument exists before it expands `%%`, so a psbox path with a `%`
+    /// in it runs through `/usr/bin/env`.
+    fn exec_with(&self, rest: impl IntoIterator<Item = String>) -> Result<String> {
+        let psbox = self.psbox.to_string_lossy();
+        let mut cmd = Vec::new();
+        if psbox.contains('%') {
+            cmd.push("/usr/bin/env".into());
+        }
+        cmd.extend([&*psbox, "run", self.sandbox, "--app", self.app].map(literal));
+        cmd.extend(rest);
+        join_exec(&cmd)
     }
 
-    /// The `Exec` value that runs the app with `args`.
-    pub fn exec(&self, args: &[String]) -> String {
-        let mut cmd = self.command();
-        if !args.is_empty() {
-            cmd.push("--".into());
-            cmd.extend(args.iter().cloned());
-        }
-        join_exec(&cmd)
+    /// The `Exec` value that runs the app with configured `args`: field
+    /// codes and `%%` as written, any other `%` literal.
+    pub fn exec(&self, args: &[String]) -> Result<String> {
+        let rest = match args {
+            [] => Vec::new(),
+            _ => std::iter::once("--".into())
+                .chain(args.iter().map(|a| configured(a)))
+                .collect(),
+        };
+        self.exec_with(rest)
     }
 }
 
@@ -364,19 +425,12 @@ pub fn rewrite(entry: &mut Entry, target: &Target<'_>, remove_args: &[String]) -
         let Some(exec) = entry.get(&section, "Exec").map(str::to_string) else {
             continue;
         };
-        let mut cmd = target.command();
-        match launch_for(&exec, remove_args)? {
-            Launch::Command(args) => {
-                cmd.push("--".into());
-                cmd.extend(args);
-            }
-            Launch::Exec(args) => {
-                cmd.push("--exec".into());
-                cmd.push("--".into());
-                cmd.extend(args);
-            }
-        }
-        entry.set(&section, "Exec", &join_exec(&cmd));
+        let (mode, args) = match launch_for(&exec, remove_args).with_context(|| format!("[{section}] Exec"))? {
+            Launch::Command(args) => (&["--"][..], args),
+            Launch::Exec(args) => (&["--exec", "--"][..], args),
+        };
+        let rest = mode.iter().map(|m| m.to_string()).chain(args);
+        entry.set(&section, "Exec", &target.exec_with(rest)?);
     }
     Ok(())
 }
@@ -386,13 +440,13 @@ pub fn rewrite(entry: &mut Entry, target: &Target<'_>, remove_args: &[String]) -
 /// program may exist only inside the sandbox), no D-Bus activation (which
 /// would start the app on the host), `Type=Application`, not `Hidden`, and
 /// `Actions` naming the action sections there are.
-pub fn finish(entry: &mut Entry, target: &Target<'_>) {
+pub fn finish(entry: &mut Entry, target: &Target<'_>) -> Result<()> {
     if entry.get(MAIN, "Exec").is_none() {
         let args: Vec<String> = match entry.get(MAIN, "MimeType") {
             Some(_) => vec!["%U".into()],
             None => Vec::new(),
         };
-        entry.set(MAIN, "Exec", &target.exec(&args));
+        entry.set(MAIN, "Exec", &target.exec(&args)?);
     }
     for section in entry.exec_sections() {
         entry.remove(&section, "TryExec");
@@ -405,6 +459,7 @@ pub fn finish(entry: &mut Entry, target: &Target<'_>) {
         true => entry.remove(MAIN, "Actions"),
         false => entry.set(MAIN, "Actions", &format!("{};", actions.join(";"))),
     }
+    Ok(())
 }
 
 /// A minimal entry that hides a host autostart entry with the same id.
@@ -451,7 +506,7 @@ mod tests {
         let mut e = Entry::parse(FIREFOX).unwrap();
         e.set(MAIN, "Hidden", "true");
         rewrite(&mut e, &target(), &[]).unwrap();
-        finish(&mut e, &target());
+        finish(&mut e, &target()).unwrap();
         assert_eq!(
             e.get(MAIN, "Exec"),
             Some("/usr/bin/psbox run firefox --app firefox -- %u")
@@ -478,21 +533,21 @@ mod tests {
         let mut e = Entry::new();
         e.set(MAIN, "MimeType", "text/plain;");
         e.set(MAIN, "Actions", "gone;");
-        finish(&mut e, &target());
+        finish(&mut e, &target()).unwrap();
         assert_eq!(
             e.get(MAIN, "Exec"),
             Some("/usr/bin/psbox run firefox --app firefox -- %U")
         );
         assert_eq!(e.get(MAIN, "Actions"), None, "no action sections, no Actions");
         let mut plain = Entry::new();
-        finish(&mut plain, &target());
+        finish(&mut plain, &target()).unwrap();
         assert_eq!(
             plain.get(MAIN, "Exec"),
             Some("/usr/bin/psbox run firefox --app firefox")
         );
         assert_eq!(
-            target().exec(&["a b".into()]),
-            "/usr/bin/psbox run firefox --app firefox -- \"a b\""
+            target().exec(&["a b".into(), "%U".into(), "a\\".into()]).unwrap(),
+            "/usr/bin/psbox run firefox --app firefox -- \"a b\" %U \"a\\\\\\\\\""
         );
     }
 
@@ -537,11 +592,83 @@ mod tests {
 
     #[test]
     fn exec_quoting_round_trips() {
-        let args: Vec<String> = ["/usr/bin/psbox", "a b", "say \"hi\"", "$HOME", "plain", ""]
-            .map(String::from)
-            .to_vec();
-        assert_eq!(split_exec(&join_exec(&args)).unwrap(), args);
+        let args: Vec<String> = [
+            "/usr/bin/psbox",
+            "a b",
+            "say \"hi\"",
+            "$HOME",
+            "plain",
+            "",
+            "trailing\\",
+            "\\",
+            "tab\tnew\nline",
+            "%U",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(split_exec(&join_exec(&args).unwrap()).unwrap(), args);
+        assert_eq!(join_exec(&["a\\".into()]).unwrap(), "\"a\\\\\\\\\"");
+        assert_eq!(join_exec(&["a\nb".into()]).unwrap(), "\"a\\nb\"");
         assert!(split_exec("\"open").is_err());
+    }
+
+    #[test]
+    fn exec_values_are_unescaped_before_splitting() {
+        assert_eq!(split_exec("sh \"a\\\\\\\\\"").unwrap(), ["sh", "a\\"]);
+        assert_eq!(split_exec("app\\sx \"a\\tb\"").unwrap(), ["app", "x", "a\tb"]);
+        assert!(
+            split_exec("sh -c \"echo \\\"hi\\\"\"").is_err(),
+            "\\\" is no string escape"
+        );
+        assert!(split_exec("app \\").is_err());
+    }
+
+    #[test]
+    fn field_codes_survive_and_literal_percents_are_doubled() {
+        let mut e = Entry::parse("[Desktop Entry]\nExec=app --level=50%% --rate=50%% %% %f\n").unwrap();
+        rewrite(&mut e, &target(), &["--rate=50%".into(), "%".into(), "%f".into()]).unwrap();
+        assert_eq!(
+            e.get(MAIN, "Exec"),
+            Some("/usr/bin/psbox run firefox --app firefox -- --level=50%% %f")
+        );
+        let mut e = Entry::parse("[Desktop Entry]\nExec=app --label=100%%complete --file=%f --flag=%%F\n").unwrap();
+        rewrite(
+            &mut e,
+            &target(),
+            &["--label=100%complete".into(), "--file=%f".into(), "--flag=%F".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            e.get(MAIN, "Exec"),
+            Some("/usr/bin/psbox run firefox --app firefox -- --file=%f")
+        );
+        let mut e = Entry::parse("[Desktop Entry]\nExec=app %% %%%% %u\n").unwrap();
+        rewrite(&mut e, &target(), &["%%".into()]).unwrap();
+        assert_eq!(
+            e.get(MAIN, "Exec"),
+            Some("/usr/bin/psbox run firefox --app firefox -- %% %u")
+        );
+    }
+
+    #[test]
+    fn configured_arguments_keep_field_codes_and_double_other_percents() {
+        let args = ["%U", "--file=%f", "%%", "100%%", "100%", "50%off", "%d", "%"].map(String::from);
+        assert_eq!(
+            target().exec(&args).unwrap(),
+            "/usr/bin/psbox run firefox --app firefox -- %U --file=%f %% 100%% 100%% 50%%off %%d %%"
+        );
+    }
+
+    #[test]
+    fn a_psbox_path_with_a_percent_runs_through_env() {
+        let percent = Target {
+            psbox: Path::new("/opt/100%/psbox"),
+            ..target()
+        };
+        assert_eq!(
+            percent.exec(&["%U".into()]).unwrap(),
+            "/usr/bin/env /opt/100%%/psbox run firefox --app firefox -- %U"
+        );
     }
 
     #[test]

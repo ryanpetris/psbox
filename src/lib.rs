@@ -35,6 +35,7 @@ mod x11;
 #[cfg(fuzzing)]
 pub mod fuzz;
 
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 use anyhow::Result;
@@ -304,25 +305,24 @@ fn command() -> clap::Command {
         "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{groups}{}\n{{options}}{{after-help}}",
         ui::paint(ui::GREEN.bold(), "Options:")
     ))
-    .color(color_arg())
+    .color(color_arg(std::env::args_os().skip(1)))
 }
 
 /// `--color` from the command line, read ahead of parsing so help and usage
 /// errors follow it too.
-fn color_arg() -> clap::ColorChoice {
-    let args: Vec<String> = std::env::args().skip(1).take_while(|a| a != "--").collect();
-    let value = args
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(i, a)| match a.strip_prefix("--color") {
-            Some(v) if v.starts_with('=') => Some(v[1..].to_string()),
-            Some("") => args.get(i + 1).cloned(),
-            _ => None,
-        });
-    match value.as_deref() {
-        Some("always") => clap::ColorChoice::Always,
-        Some("never") => clap::ColorChoice::Never,
+fn color_arg(args: impl IntoIterator<Item = OsString>) -> clap::ColorChoice {
+    let args: Vec<_> = args.into_iter().take_while(|arg| arg != "--").collect();
+    let value = args.iter().enumerate().rev().find_map(|(i, arg)| {
+        let arg = arg.as_encoded_bytes();
+        if arg == b"--color" {
+            args.get(i + 1).map(|value| value.as_encoded_bytes())
+        } else {
+            arg.strip_prefix(b"--color=")
+        }
+    });
+    match value {
+        Some(b"always") => clap::ColorChoice::Always,
+        Some(b"never") => clap::ColorChoice::Never,
         _ => clap::ColorChoice::Auto,
     }
 }
@@ -409,5 +409,42 @@ fn dispatch(cmd: Cmd) -> Result<i32> {
             supervisor::run(&plan::Identity::from_key(&key)?)?;
             Ok(0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::ffi::OsStringExt;
+
+    use super::*;
+
+    #[test]
+    fn color_arg_accepts_non_utf8_file_paths_and_stops_at_separator() {
+        let file = OsString::from_vec(b"config-\xff.jsonnet".to_vec());
+        assert_eq!(
+            color_arg([
+                "sandbox".into(),
+                "--file".into(),
+                file.clone(),
+                "--color".into(),
+                "always".into()
+            ]),
+            clap::ColorChoice::Always
+        );
+        assert_eq!(
+            color_arg([
+                "--color=never".into(),
+                "sandbox".into(),
+                "--file".into(),
+                file,
+                "--".into(),
+                "--color=always".into()
+            ]),
+            clap::ColorChoice::Never
+        );
+        assert_eq!(
+            color_arg(["--".into(), "--color=always".into()]),
+            clap::ColorChoice::Auto
+        );
     }
 }

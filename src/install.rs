@@ -211,7 +211,7 @@ fn build(source: &Source<'_>, target: &Target<'_>) -> Result<Entry> {
                     entry.set(&section, "Name", &desktop::escape(name)?);
                 }
                 apply_keys(&mut entry, &section, &a.keys)?;
-                entry.set(&section, "Exec", &target.exec(&a.arguments));
+                entry.set(&section, "Exec", &target.exec(&a.arguments)?);
             }
         }
     }
@@ -220,7 +220,7 @@ fn build(source: &Source<'_>, target: &Target<'_>) -> Result<Entry> {
         Some(false) => entry.remove(desktop::MAIN, "NoDisplay"),
         None => {}
     }
-    desktop::finish(&mut entry, target);
+    desktop::finish(&mut entry, target)?;
     Ok(entry)
 }
 
@@ -739,6 +739,48 @@ mod tests {
         assert_eq!(e.get(desktop::MAIN, "Name"), Some("Mine"));
         assert_eq!(e.get(desktop::MAIN, "Actions"), None);
         assert!(e.actions().is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn exec_lines_are_quoted_then_escaped() {
+        let (root, dirs) = setup("exec");
+        fs::write(
+            root.join("usr/share/applications/tool.desktop"),
+            "[Desktop Entry]\nName=Tool\nExec=tool \"C:\\\\\\\\\" %U\n",
+        )
+        .unwrap();
+        let s = spec(
+            "tool",
+            "{ app+: { tool: { 'source-id': 'tool',
+                               actions: { dir: { arguments: ['dir\\\\', '100%', '%%', '%U'] } } } } }",
+            &[],
+        );
+        let generation = generate(&[("tool".into(), s)], &dirs, psbox());
+        assert!(generation.warnings.is_empty(), "{:?}", generation.warnings);
+        let e = Entry::parse(&generation.entries[0].body).unwrap();
+        assert_eq!(
+            e.get(desktop::MAIN, "Exec"),
+            Some("/usr/bin/psbox run tool --app tool -- \"C:\\\\\\\\\" %U")
+        );
+        assert_eq!(
+            e.get("Desktop Action dir", "Exec"),
+            Some("/usr/bin/psbox run tool --app tool -- \"dir\\\\\\\\\" 100%% %% %U")
+        );
+
+        fs::write(
+            root.join("usr/share/applications/tool.desktop"),
+            "[Desktop Entry]\nName=Tool\nExec=tool \\\"x\\\"\n",
+        )
+        .unwrap();
+        let s = spec("tool", "{ app+: { tool: { 'source-id': 'tool' } } }", &[]);
+        let generation = generate(&[("tool".into(), s)], &dirs, psbox());
+        assert!(generation.entries.is_empty());
+        assert!(
+            generation.warnings[0].2.contains("invalid escape"),
+            "{:?}",
+            generation.warnings
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 

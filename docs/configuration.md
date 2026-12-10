@@ -477,8 +477,10 @@ An entry is a copy of the host's (`source-id`) or built from `keys`, with
   `NoDisplay` cannot be set (psbox writes them), nor can a key with `[` or
   `]`.
 - An action becomes `[Desktop Action <name>]` with an `Exec` that runs the
-  app with its `arguments`; `null` removes a copied action. Actions merge
-  by name onto the copied ones, and `Actions=` names the ones there are.
+  app with its `arguments`; `null` removes a copied action. `arguments`
+  accepts Desktop Entry field codes (for example `%U` passes the selected
+  URLs, and `%%` is a literal `%`). Actions merge by name onto the copied
+  ones, and `Actions=` names the ones there are.
 - Every copied `Exec` (including actions) becomes `psbox run <sandbox> --app
   <app> -- <args>`: the program is dropped and its arguments kept. One that
   names a path or starts with `env` runs exactly as written, with `--app
