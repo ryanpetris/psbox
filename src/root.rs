@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
@@ -15,8 +15,9 @@ use crate::plan::{Mount, Plan};
 use crate::spec::Network;
 use crate::sys::fd::Seqpacket;
 use crate::sys::mount::{
-    FsContext, MOUNT_ATTR_NODEV, MOUNT_ATTR_NOSUID, MOUNT_ATTR_RDONLY, PointKind, attach, bind_tree, clone_tree,
-    make_point, open_dir, open_source, overlay, set_attr_fd, set_attr_path, tmpfs,
+    FsContext, MOUNT_ATTR_NODEV, MOUNT_ATTR_NOSUID, MOUNT_ATTR_RDONLY, PointKind, RESOLVE_SAFE_IN_ROOT, attach,
+    bind_tree, clone_tree, fd_path, make_point, open_dir, open_source, openat2, overlay, set_attr_fd, set_attr_path,
+    tmpfs,
 };
 use crate::sys::ns;
 
@@ -191,8 +192,8 @@ fn bind(
 /// build), bound to `dst`, then unlinked from the root. When `dst` is a
 /// symlink inside the root (such as `/etc/resolv.conf` pointing into
 /// `/run/systemd/resolve`), the file goes where the link points.
-fn file(root: std::os::fd::BorrowedFd<'_>, new_root: &Path, dst: &Path, content: &str, n: usize) -> Result<()> {
-    let target = resolve_in_root(new_root, dst)?;
+fn file(root: BorrowedFd<'_>, new_root: &Path, dst: &Path, content: &str, n: usize) -> Result<()> {
+    let target = resolve_in_root(root, dst)?;
     let scratch = new_root.join(format!(".psbox-file-{n}"));
     fs::write(&scratch, content)?;
     let tree = clone_tree(&scratch, false)?;
@@ -207,32 +208,46 @@ fn file(root: std::os::fd::BorrowedFd<'_>, new_root: &Path, dst: &Path, content:
     Ok(())
 }
 
-/// Follows symlinks at `path` (a sandbox path) within `new_root`, without
+/// Follows symlinks at `path` (a sandbox path) within `root`, without
 /// requiring the final target to exist.
-fn resolve_in_root(new_root: &Path, path: &Path) -> Result<PathBuf> {
-    let mut path = path.to_path_buf();
-    for _ in 0..16 {
-        let Ok(link) = fs::read_link(new_root.join(rel(&path))) else {
+fn resolve_in_root(root: BorrowedFd<'_>, path: &Path) -> Result<PathBuf> {
+    let mut path = normalize_in_root(path);
+    let mut links = 0;
+    loop {
+        let Some(name) = path.file_name() else {
             return Ok(path);
         };
-        let joined = if link.is_absolute() {
-            link
-        } else {
-            path.parent().unwrap_or(Path::new("/")).join(link)
+        let parent = path.parent().unwrap_or(Path::new("/"));
+        let dir = match openat2(root, parent, libc::O_PATH | libc::O_DIRECTORY, RESOLVE_SAFE_IN_ROOT) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(e).with_context(|| format!("resolve {}", path.display())),
         };
-        let mut clean = PathBuf::from("/");
-        for c in joined.components() {
-            match c {
-                std::path::Component::ParentDir => {
-                    clean.pop();
-                }
-                std::path::Component::Normal(p) => clean.push(p),
-                _ => {}
-            }
+        let link = match fs::read_link(fd_path(dir.as_fd()).join(name)) {
+            Ok(link) => link,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::EINVAL)) => return Ok(path),
+            Err(e) => return Err(e).with_context(|| format!("read link {}", path.display())),
+        };
+        if links == 40 {
+            anyhow::bail!("too many symlinks at {}", path.display());
         }
-        path = clean;
+        links += 1;
+        path = normalize_in_root(&parent.join(link));
     }
-    anyhow::bail!("too many symlinks at {}", path.display())
+}
+
+fn normalize_in_root(path: &Path) -> PathBuf {
+    let mut clean = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                clean.pop();
+            }
+            std::path::Component::Normal(part) => clean.push(part),
+            _ => {}
+        }
+    }
+    clean
 }
 
 /// Brings up the loopback interface of a new network namespace.
@@ -403,6 +418,94 @@ mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
+
+    fn test_root(name: &str) -> (PathBuf, OwnedFd) {
+        let root = std::env::temp_dir().join(format!("psbox-root-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        let fd = open_dir(&root).unwrap();
+        (root, fd)
+    }
+
+    #[test]
+    fn generated_file_accepts_40_links_and_rejects_41() {
+        let (root, fd) = test_root("links");
+        fs::write(root.join("target"), "content").unwrap();
+        for n in 0..41 {
+            let target = if n == 40 {
+                "target".to_string()
+            } else {
+                format!("link-{}", n + 1)
+            };
+            symlink(target, root.join(format!("link-{n}"))).unwrap();
+        }
+        assert_eq!(
+            resolve_in_root(fd.as_fd(), Path::new("/link-1")).unwrap(),
+            Path::new("/target")
+        );
+        fs::remove_file(root.join("target")).unwrap();
+        assert_eq!(
+            resolve_in_root(fd.as_fd(), Path::new("/link-1")).unwrap(),
+            Path::new("/target")
+        );
+        assert!(resolve_in_root(fd.as_fd(), Path::new("/link-0")).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn generated_file_accepts_dangling_link_and_rejects_cycle() {
+        let (root, fd) = test_root("dangling");
+        symlink("missing", root.join("dangling")).unwrap();
+        symlink("cycle-b", root.join("cycle-a")).unwrap();
+        symlink("cycle-a", root.join("cycle-b")).unwrap();
+        assert_eq!(
+            resolve_in_root(fd.as_fd(), Path::new("/dangling")).unwrap(),
+            Path::new("/missing")
+        );
+        assert!(resolve_in_root(fd.as_fd(), Path::new("/cycle-a")).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn generated_file_reports_non_directory_parent() {
+        let (root, fd) = test_root("errors");
+        fs::write(root.join("file"), "content").unwrap();
+        let error = resolve_in_root(fd.as_fd(), Path::new("/file/target")).unwrap_err();
+        assert_eq!(
+            error.root_cause().downcast_ref::<io::Error>().unwrap().raw_os_error(),
+            Some(libc::ENOTDIR)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn generated_file_links_stay_inside_root() {
+        let (root, fd) = test_root("rooted");
+        fs::create_dir(root.join("dir")).unwrap();
+        fs::write(root.join("target"), "content").unwrap();
+        symlink("/dir/../target", root.join("absolute")).unwrap();
+        symlink("../target", root.join("dir/relative")).unwrap();
+        symlink("/outside", root.join("dir/escape")).unwrap();
+        symlink("/", root.join("host-root")).unwrap();
+        assert_eq!(
+            resolve_in_root(fd.as_fd(), Path::new("/absolute")).unwrap(),
+            Path::new("/target")
+        );
+        assert_eq!(
+            resolve_in_root(fd.as_fd(), Path::new("/missing/../absolute")).unwrap(),
+            Path::new("/target")
+        );
+        assert_eq!(
+            resolve_in_root(fd.as_fd(), Path::new("/dir/relative")).unwrap(),
+            Path::new("/target")
+        );
+        assert_eq!(
+            resolve_in_root(fd.as_fd(), Path::new("/dir/escape")).unwrap(),
+            Path::new("/outside")
+        );
+        assert!(resolve_in_root(fd.as_fd(), Path::new("/host-root/etc/passwd")).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn ready_handshake_preserves_handles_notification_facts_and_cloexec() {

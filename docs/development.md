@@ -113,7 +113,7 @@ Verified beyond the unit tests on Linux 7.2 with GNOME, unless an entry notes an
 | Device hotplug: a security key plugged in while a browser runs appears in the sandbox and works for passkeys | Works |
 | Idle stop after `idle-timeout` with no workload; socket kept for the next launch | Works |
 | GTK 4 apps on headless GNOME Shell through the forwarded Wayland socket, rendering on the GPU | Works |
-| Private session bus per sandbox; portal services not activated inside | Works |
+| Private session bus per sandbox; portal services not activated inside | Works; disposable named sandbox startup and reactivation both answer `ListNames` after readiness |
 | GNOME app identity: GTK apps report their real app id and group under their desktop entries | Works |
 | Gateway: Settings, Inhibit, notifications (tagged with the app id), file chooser (a host file mounted at `$XDG_RUNTIME_DIR/doc/1/<name>`) | Work |
 | Gateway: `Background`, `DynamicLauncher`, `file://` in `OpenURI`, other bus names | Refused and logged |
@@ -121,7 +121,7 @@ Verified beyond the unit tests on Linux 7.2 with GNOME, unless an entry notes an
 | `psbox check <sandbox>`: the sandbox and its tasks checked without starting anything | Works |
 | `install` with a missing `sandboxes` directory (removes its entries) and with one that is unreadable or a file (an error, nothing changes) | Works |
 | Shares through symlinks (read-write, read-only, overlay, live mount); a symlink to a missing path reported | Works |
-| Network modes `isolated` (DNS and HTTPS; host loopback unreachable; gigabit throughput through pasta), `none`, `host` | Work |
+| Network modes `isolated` (DNS and HTTPS; host loopback unreachable; gigabit throughput through pasta), `none`, `host` | Work; an `isolated` sandbox reads the generated `/etc/resolv.conf` with the pasta DNS nameserver through a host relative symlink into `/run/systemd/resolve` |
 | Network default with and without pasta: `isolated`; `host (no pasta)`, the `check` warning, and the startup report | Works |
 | Live config: mount added and removed under a running process; env change on the next process; `home` change restarts when idle and warns while busy; a live mount beneath a changed mount attached again | Works |
 | Forwarded socket appearing late, and replaced by a restarted server | Re-attached |

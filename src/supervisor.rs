@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -704,19 +704,6 @@ impl Supervisor {
         self.portal_env(&mut env, identity.is_some());
         let root = self.root()?;
         bus::prepare(root.as_fd(), &paths, &self.plan().home, &self.plan().dbus_talk)?;
-        let argv = vec![
-            "dbus-daemon".to_string(),
-            format!("--config-file={}", paths.config.display()),
-            "--nofork".into(),
-            "--nopidfile".into(),
-            "--nosyslog".into(),
-        ];
-        let stdio = [
-            std::io::stdin().as_fd().try_clone_to_owned()?,
-            std::io::stdout().as_fd().try_clone_to_owned()?,
-            std::io::stderr().as_fd().try_clone_to_owned()?,
-        ];
-        let daemon = self.spawn(argv, env, PathBuf::from("/"), stdio, Vec::new(), &self.cg.bus, true)?;
         // The socket's directory, opened without following symlinks, named
         // through its descriptor.
         let socket_dir = mount::openat2(
@@ -726,15 +713,32 @@ impl Supervisor {
             mount::RESOLVE_SAFE_IN_ROOT,
         )?;
         let socket = mount::fd_path(socket_dir.as_fd()).join(paths.socket.file_name().expect("socket has a name"));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while crate::dbus::Conn::connect_path(&socket).is_err() {
-            if Instant::now() > deadline || poll_readable(&[daemon.pidfd.as_fd()], 0)?[0] {
-                bail!("dbus-daemon did not start");
-            }
-            std::thread::sleep(Duration::from_millis(20));
+
+        let (ready, notify) = io::pipe().context("create dbus-daemon readiness pipe")?;
+        let daemon = self.spawn(
+            vec![
+                "dbus-daemon".into(),
+                format!("--config-file={}", paths.config.display()),
+                "--nofork".into(),
+                "--nopidfile".into(),
+                "--nosyslog".into(),
+                "--print-address=3".into(),
+            ],
+            env,
+            PathBuf::from("/"),
+            Self::stdio()?,
+            vec![notify.into()],
+            &self.cg.bus,
+            true,
+        )?;
+        let pidfd = daemon.pidfd.as_fd();
+        let started =
+            wait_bus_ready(ready, pidfd).and_then(|()| Gateway::start(&socket, &self.plan().dbus_talk, self.clone()));
+        if let Err(e) = started {
+            let _ = ns::pidfd_send_signal(pidfd, libc::SIGKILL);
+            let _ = spawn::wait(pidfd);
+            return Err(e);
         }
-        let host: Arc<dyn gateway::Host> = self.clone();
-        Gateway::start(&socket, &self.plan().dbus_talk, host)?;
         eprintln!(
             "psbox[{}]: session bus ready (dbus-daemon pid {})",
             self.key(),
@@ -1598,6 +1602,18 @@ impl Supervisor {
     }
 }
 
+fn wait_bus_ready(mut ready: io::PipeReader, pidfd: BorrowedFd<'_>) -> Result<()> {
+    let events = poll_readable(&[ready.as_fd(), pidfd], -1).context("wait for dbus-daemon readiness")?;
+    if events[1] {
+        bail!("dbus-daemon exited before reporting its address");
+    }
+    // The daemon writes the address in one write. One byte signals readiness;
+    // the gateway uses the socket path already resolved from the sandbox root.
+    ready
+        .read_exact(&mut [0])
+        .context("dbus-daemon did not report its address")
+}
+
 const CAP_NET_BIND_SERVICE: u32 = 10;
 const CAP_NET_ADMIN: u32 = 12;
 const CAP_NET_RAW: u32 = 13;
@@ -1967,7 +1983,28 @@ impl gateway::Host for Supervisor {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+    use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn bus_address_signals_readiness_without_waiting_for_pipe_close() {
+        let (ready, mut notify) = io::pipe().unwrap();
+        let (pidfd, _running) = io::pipe().unwrap();
+        notify.write_all(b"unix:path=/run/bus\n").unwrap();
+        wait_bus_ready(ready, pidfd.as_fd()).unwrap();
+    }
+
+    #[test]
+    fn bus_startup_fails_on_pipe_close_or_daemon_exit() {
+        let (ready, notify) = io::pipe().unwrap();
+        let (pidfd, running) = io::pipe().unwrap();
+        drop(notify);
+        assert!(wait_bus_ready(ready, pidfd.as_fd()).is_err());
+
+        let (ready, _notify) = io::pipe().unwrap();
+        drop(running);
+        assert!(wait_bus_ready(ready, pidfd.as_fd()).is_err());
+    }
 
     #[test]
     fn task_refresh_sources_follow_its_mount_overrides() {
