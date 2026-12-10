@@ -449,39 +449,50 @@ pub fn rewrite_paths(msg: &mut Message, from: &str, to: &str) {
 
 /// Decodes a `file://` URI into a path.
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
-    let path = rest.strip_prefix("localhost").unwrap_or(rest);
+    use std::os::unix::ffi::OsStringExt;
+
+    if !uri.is_ascii() {
+        return None;
+    }
+    let parsed = oxiri::Iri::parse(uri).ok()?;
+    let authority = parsed.authority().unwrap_or_default();
+    if !parsed.scheme().eq_ignore_ascii_case("file")
+        || !(authority.is_empty() || authority.eq_ignore_ascii_case("localhost"))
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let path = parsed.path();
     if !path.starts_with('/') {
         return None;
     }
-    let b = path.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            out.push(u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).ok()?, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
+    let mut out = Vec::with_capacity(path.len());
+    for (i, segment) in path.split('/').enumerate() {
+        if i > 0 {
+            out.push(b'/');
         }
+        let bytes = percent_encoding::percent_decode_str(segment).collect::<Vec<_>>();
+        if bytes == b".." || bytes.contains(&b'/') || bytes.contains(&0) {
+            return None;
+        }
+        out.extend(bytes);
     }
-    use std::os::unix::ffi::OsStringExt;
     Some(PathBuf::from(std::ffi::OsString::from_vec(out)))
 }
 
 /// Encodes a path as a `file://` URI.
 pub fn path_to_uri(path: &Path) -> String {
+    use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_encode};
     use std::os::unix::ffi::OsStrExt;
-    let mut out = String::from("file://");
-    for &c in path.as_os_str().as_bytes() {
-        if c.is_ascii_alphanumeric() || b"/-_.~".contains(&c) {
-            out.push(c as char);
-        } else {
-            out.push_str(&format!("%{c:02X}"));
-        }
-    }
-    out
+
+    const PATH: &AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'/')
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+    format!("file://{}", percent_encode(path.as_os_str().as_bytes(), PATH))
 }
 
 #[cfg(test)]
@@ -884,6 +895,42 @@ mod tests {
         assert_eq!(uri_to_path(&uri).unwrap(), p);
         assert_eq!(uri_to_path("file://localhost/tmp/x").unwrap(), Path::new("/tmp/x"));
         assert_eq!(uri_to_path("https://x/y"), None);
+        assert_eq!(
+            path_to_uri(&uri_to_path("file:///tmp//./a").unwrap()),
+            "file:///tmp//./a"
+        );
+
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/a\xff#%.txt"));
+        assert_eq!(path_to_uri(bytes), "file:///tmp/a%FF%23%25.txt");
+        assert_eq!(uri_to_path(&path_to_uri(bytes)).as_deref(), Some(bytes));
+        assert_eq!(
+            uri_to_path("file://LOCALHOST/tmp/a%FF%23%25.txt").as_deref(),
+            Some(bytes)
+        );
+    }
+
+    #[test]
+    fn rejects_file_uris_that_change_the_host_path() {
+        for uri in [
+            "file://remote/tmp/a",
+            "file://user@localhost/tmp/a",
+            "file://localhost:80/tmp/a",
+            "file://localhost",
+            "file://",
+            "file:tmp/a",
+            "file://relative",
+            "file:///tmp/a?query",
+            "file:///tmp/a#fragment",
+            "file:///tmp/a%00b",
+            "file:///tmp/a%2Fb",
+            "file:///tmp/%2E%2E/etc/passwd",
+            "file:///tmp/a%",
+            "file:///tmp/a%GG",
+            "file:///tmp/é",
+        ] {
+            assert_eq!(uri_to_path(uri), None, "{uri}");
+        }
     }
 
     #[test]

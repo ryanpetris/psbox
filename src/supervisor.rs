@@ -20,9 +20,7 @@ use crate::gateway::{self, Gateway};
 use crate::inject;
 use crate::plan::{HostEnv, Identity, Mount, PORTAL_ENV, Plan, client_env_allowed};
 use crate::portal::Policy;
-use crate::protocol::{
-    self, Hotplug, LiveMount, NoIdentity, Process, PublishedDevice, Request, Response, Status, Unidentified,
-};
+use crate::protocol::{self, Hotplug, NoIdentity, Process, PublishedDevice, Request, Response, Status, Unidentified};
 use crate::root;
 use crate::spawn::{self, Exit, SpawnJob};
 use crate::spec::{DbusMode, DeviceClass, MountMode, Network, Spec, XwaylandMode};
@@ -45,6 +43,13 @@ struct Prepared {
     tree: OwnedFd,
     dst: PathBuf,
     kind: PointKind,
+}
+
+#[derive(Clone)]
+struct LiveMount {
+    host: PathBuf,
+    at: PathBuf,
+    mode: MountMode,
 }
 
 /// One launch: what it ran under, while its cgroup exists.
@@ -78,6 +83,16 @@ struct State {
     unapplied: Vec<String>,
     /// Forwarded host sockets currently attached (sandbox paths).
     sockets: HashSet<PathBuf>,
+}
+
+impl State {
+    fn record_mount(&mut self, host: &Path, at: &Path, mode: MountMode) {
+        self.mounts.push(LiveMount {
+            host: host.to_owned(),
+            at: at.to_owned(),
+            mode,
+        });
+    }
 }
 
 struct Supervisor {
@@ -380,7 +395,7 @@ impl Supervisor {
             }
             Request::Umount { at } => {
                 let _mounting = self.mounting.lock().unwrap();
-                self.umount(&at)?;
+                self.umount(Path::new(&at))?;
                 protocol::send(conn, &Response::Done, &[])?;
                 Ok(())
             }
@@ -1007,8 +1022,7 @@ impl Supervisor {
         let live = self.state.lock().unwrap().mounts.clone();
         let covers = |at: &Path| dst.starts_with(at);
         let elsewhere_at_dst = plan.mounts.iter().any(|o| !std::ptr::eq(o, m) && o.dst() == dst);
-        if elsewhere_at_dst || later.iter().any(|o| covers(o.dst())) || live.iter().any(|lm| covers(Path::new(&lm.at)))
-        {
+        if elsewhere_at_dst || later.iter().any(|o| covers(o.dst())) || live.iter().any(|lm| covers(&lm.at)) {
             bail!("something else is mounted over it");
         }
         let beneath = |at: &Path| at != dst && at.starts_with(dst);
@@ -1016,12 +1030,12 @@ impl Supervisor {
             self.rebuild_within(plan, inner, fresh.tree.as_fd(), dst)
                 .with_context(|| format!("rebuild {}", inner.dst().display()))?;
         }
-        for lm in live.iter().filter(|lm| beneath(Path::new(&lm.at))) {
-            let what = || format!("live mount {} from {}", lm.at, lm.host);
-            let (tree, kind) = self.live_tree(Path::new(&lm.host), lm.mode).with_context(what)?;
+        for lm in live.iter().filter(|lm| beneath(&lm.at)) {
+            let what = || format!("live mount {} from {}", lm.at.display(), lm.host.display());
+            let (tree, kind) = self.live_tree(&lm.host, lm.mode).with_context(what)?;
             let p = Prepared {
                 tree,
-                dst: PathBuf::from(&lm.at),
+                dst: lm.at.clone(),
                 kind,
             };
             attach_within(fresh.tree.as_fd(), dst, p).with_context(what)?;
@@ -1105,7 +1119,7 @@ impl Supervisor {
             .collect();
         for lm in &self.state.lock().unwrap().mounts {
             if lm.mode == MountMode::ReadWrite {
-                out.push(PathBuf::from(&lm.host));
+                out.push(lm.host.clone());
             }
         }
         out
@@ -1181,14 +1195,14 @@ impl Supervisor {
                     .detach
                     .iter()
                     .chain(&change.attach)
-                    .any(|m| Path::new(&lm.at).starts_with(m.dst()))
+                    .any(|m| lm.at.starts_with(m.dst()))
             });
             st.mounts = kept;
             lost
         };
         for lm in lost {
-            if let Err(e) = self.mount(Path::new(&lm.host), Path::new(&lm.at), lm.mode) {
-                eprintln!("psbox[{}]: re-attach {}: {e:#}", self.key(), lm.at);
+            if let Err(e) = self.mount(&lm.host, &lm.at, lm.mode) {
+                eprintln!("psbox[{}]: re-attach {}: {e:#}", self.key(), lm.at.display());
             }
         }
         if !failed.is_empty() {
@@ -1337,28 +1351,6 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Where a host path already appears in the sandbox through a writable
-    /// bind, if anywhere.
-    fn visible_at(&self, host_path: &Path) -> Option<PathBuf> {
-        let live = self.state.lock().unwrap().mounts.clone();
-        let plan = self.plan();
-        let mounts: Vec<(Option<PathBuf>, PathBuf)> = plan
-            .mounts
-            .iter()
-            .map(|m| match m {
-                Mount::Bind {
-                    src, dst, ro: false, ..
-                } => (Some(src.clone()), dst.clone()),
-                other => (None, other.dst().to_path_buf()),
-            })
-            .chain(live.iter().map(|m| {
-                let src = (m.mode == MountMode::ReadWrite).then(|| PathBuf::from(&m.host));
-                (src, PathBuf::from(&m.at))
-            }))
-            .collect();
-        visible_through(&mounts, host_path)
-    }
-
     /// Creates the mount point `at` inside the sandbox. Paths on the
     /// read-only root or `/dev` are created through the writable views;
     /// everything else through the sandbox's own view of its root, so a
@@ -1435,11 +1427,7 @@ impl Supervisor {
             src.display(),
             dst.display()
         );
-        self.state.lock().unwrap().mounts.push(LiveMount {
-            host: src.to_string_lossy().into_owned(),
-            at: dst.to_string_lossy().into_owned(),
-            mode,
-        });
+        self.state.lock().unwrap().record_mount(src, dst, mode);
         Ok(())
     }
 
@@ -1456,21 +1444,16 @@ impl Supervisor {
         Ok(mount::bind_tree(source, mode == MountMode::ReadOnly)?)
     }
 
-    fn umount(&self, at: &str) -> Result<()> {
-        let dst = Path::new(at)
-            .components()
-            .collect::<PathBuf>()
-            .to_string_lossy()
-            .into_owned();
+    fn umount(&self, at: &Path) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         let idx = state
             .mounts
             .iter()
-            .position(|m| m.at == dst)
-            .ok_or_else(|| anyhow!("{dst} is not a live mount"))?;
-        inject::detach(self.init_pidfd.as_fd(), Path::new(&dst)).context("detach")?;
+            .position(|m| m.at == at)
+            .ok_or_else(|| anyhow!("{} is not a live mount", at.display()))?;
+        inject::detach(self.init_pidfd.as_fd(), &state.mounts[idx].at).context("detach")?;
         state.mounts.remove(idx);
-        eprintln!("psbox[{}]: unmounted {dst}", self.key());
+        eprintln!("psbox[{}]: unmounted {}", self.key(), at.display());
         Ok(())
     }
 
@@ -1509,7 +1492,15 @@ impl Supervisor {
             processes,
             process_count: procs.len(),
             clients: state.clients,
-            mounts: state.mounts.clone(),
+            mounts: state
+                .mounts
+                .iter()
+                .map(|m| protocol::LiveMount {
+                    host: m.host.to_string_lossy().into_owned(),
+                    at: m.at.to_string_lossy().into_owned(),
+                    mode: m.mode,
+                })
+                .collect(),
             devices: state.devices.clone(),
         }
     }
@@ -1659,8 +1650,7 @@ fn raise_ambient(caps: &[u32]) -> io::Result<()> {
     Ok(())
 }
 
-/// Maps a host path through the writable binds among `mounts`, given as
-/// `(writable source, sandbox destination)` in the order they were mounted.
+/// Maps a host path through writable plan and live mounts.
 /// A bind only counts when it is what the sandbox sees at the mapped path:
 /// it is the last mount containing that path, and the only one at the
 /// deepest place containing it. The order is only approximate (a plan
@@ -1669,7 +1659,20 @@ fn raise_ambient(caps: &[u32]) -> io::Result<()> {
 /// "not visible", which costs an extra mount rather than handing out a path
 /// that shows something else. Of the binds that count, the most specific
 /// wins.
-fn visible_through(mounts: &[(Option<PathBuf>, PathBuf)], host_path: &Path) -> Option<PathBuf> {
+fn visible_through(plan: &[Mount], live: &[LiveMount], host_path: &Path) -> Option<PathBuf> {
+    let mounts: Vec<(Option<&Path>, &Path)> = plan
+        .iter()
+        .map(|m| match m {
+            Mount::Bind {
+                src, dst, ro: false, ..
+            } => (Some(src.as_path()), dst.as_path()),
+            other => (None, other.dst()),
+        })
+        .chain(live.iter().map(|m| {
+            let src = (m.mode == MountMode::ReadWrite).then_some(m.host.as_path());
+            (src, m.at.as_path())
+        }))
+        .collect();
     let top = |path: &Path| {
         let containing: Vec<(usize, usize)> = mounts
             .iter()
@@ -1685,8 +1688,13 @@ fn visible_through(mounts: &[(Option<PathBuf>, PathBuf)], host_path: &Path) -> O
         .iter()
         .enumerate()
         .filter_map(|(i, (src, dst))| {
-            let src = src.as_ref()?;
-            let path = dst.join(host_path.strip_prefix(src).ok()?);
+            let src = (*src)?;
+            let suffix = host_path.strip_prefix(src).ok()?;
+            let path = if suffix.as_os_str().is_empty() {
+                dst.to_path_buf()
+            } else {
+                dst.join(suffix)
+            };
             (top(&path) == Some(i)).then_some((src.components().count(), path))
         })
         .max_by_key(|(depth, _)| *depth)
@@ -1935,7 +1943,8 @@ impl gateway::Host for Supervisor {
         if create && !host_path.exists() {
             fs::File::options().write(true).create_new(true).open(host_path)?;
         }
-        if let Some(p) = self.visible_at(host_path) {
+        let live = self.state.lock().unwrap().mounts.clone();
+        if let Some(p) = visible_through(&self.plan().mounts, &live, host_path) {
             return Ok(p);
         }
         let n = {
@@ -1957,6 +1966,8 @@ impl gateway::Host for Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
 
     #[test]
     fn task_refresh_sources_follow_its_mount_overrides() {
@@ -2032,9 +2043,51 @@ mod tests {
     }
 
     #[test]
+    fn repeated_file_lookups_return_the_exact_live_destination() {
+        let name = OsStr::from_bytes(b"notes-\xff");
+        let host = Path::new("/files").join(name);
+        let at = Path::new("/doc/1").join(name);
+        let mut state = State::default();
+        assert_eq!(visible_through(&[], &state.mounts, &host), None);
+        state.record_mount(&host, &at, MountMode::ReadWrite);
+
+        let other = Path::new("/files/notes-\u{fffd}");
+        let other_at = Path::new("/doc/2/notes-\u{fffd}");
+        assert_eq!(visible_through(&[], &state.mounts, other), None);
+        state.record_mount(other, other_at, MountMode::ReadWrite);
+        for (file, expected) in [(host.as_path(), at.as_path()), (other, other_at)] {
+            let found = visible_through(&[], &state.mounts, file).unwrap();
+            assert_eq!(found.as_os_str().as_bytes(), expected.as_os_str().as_bytes());
+        }
+    }
+
+    #[test]
+    fn live_directory_lookups_distinguish_folder_name_bytes() {
+        let folder = OsStr::from_bytes(b"folder-\xfe");
+        let mount = LiveMount {
+            host: Path::new("/files").join(folder),
+            at: Path::new("/doc/1").join(folder),
+            mode: MountMode::ReadWrite,
+        };
+        let file = mount.host.join("notes");
+        let expected = mount.at.join("notes");
+        let live = [mount];
+        assert_eq!(visible_through(&[], &live, &file), Some(expected));
+        assert_eq!(
+            visible_through(&[], &live, Path::new("/files/folder-\u{fffd}/notes")),
+            None
+        );
+    }
+
+    #[test]
     fn resolves_host_paths_through_the_bind_the_sandbox_sees() {
-        let rw = |src: &str, dst: &str| (Some(PathBuf::from(src)), PathBuf::from(dst));
-        let other = |dst: &str| (None, PathBuf::from(dst));
+        let rw = |src: &str, dst: &str| Mount::Bind {
+            src: src.into(),
+            dst: dst.into(),
+            ro: false,
+            optional: false,
+        };
+        let other = |dst: &str| Mount::Dir { dst: dst.into() };
         let mounts = vec![
             rw("/home/u/Sandbox/app", "/home/u"),
             rw("/home/u/Sandbox/app/Downloads/x", "/mnt/x"),
@@ -2049,7 +2102,7 @@ mod tests {
             other("/opt/z"),
             rw("/h", "/opt"),
         ];
-        let r = |p: &str| visible_through(&mounts, Path::new(p));
+        let r = |p: &str| visible_through(&mounts, &[], Path::new(p));
 
         assert_eq!(
             r("/home/u/Sandbox/app/notes.txt"),
@@ -2078,7 +2131,7 @@ mod tests {
         assert_eq!(r("/h/z/f"), None);
         assert_eq!(r("/h/f"), Some(PathBuf::from("/opt/f")));
         let same_place = vec![rw("/a", "/x"), rw("/b", "/x")];
-        assert_eq!(visible_through(&same_place, Path::new("/b/f")), None);
+        assert_eq!(visible_through(&same_place, &[], Path::new("/b/f")), None);
         assert_eq!(r("/home/u/Sandbox/application/z"), None);
         assert_eq!(r("/etc/passwd"), None);
     }

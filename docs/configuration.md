@@ -441,7 +441,7 @@ local bin = psbox.path([psbox.home, '.bin']);
 | `source-id` | both | Copy this host entry, one psbox did not write (from the `applications` directory of `$XDG_DATA_HOME`, then of `$XDG_DATA_DIRS`; for an autostart entry, the `autostart` directory of `$XDG_CONFIG_HOME`, then of `$XDG_CONFIG_DIRS`, first) |
 | `keys` | both | Desktop Entry keys for `[Desktop Entry]` |
 | `actions` | application | Actions by name: Desktop Entry keys and `arguments` |
-| `remove-arguments` | both | Arguments dropped from every copied `Exec` line (field codes stay) |
+| `remove-arguments` | both | Arguments dropped from every copied `Exec` line. Matches literal argument text (write `%` for a percent sign, unlike action `arguments` where `%%` is a literal `%`); an argument containing a Desktop Entry field code is always kept |
 | `no-display` | application | `true` writes `NoDisplay=true`: no menu entry, still an identity; `false` removes a copied one |
 | `suppress` | both | `true` writes only `Hidden=true` under `id`, hiding the host's entry with that id; nothing else may be set |
 

@@ -119,22 +119,12 @@ fn split_setting(setting: &str) -> Result<(Vec<String>, &str)> {
     loop {
         let segment;
         if rest.starts_with('"') {
-            let mut end = None;
-            let mut escaped = false;
-            for (i, ch) in rest.char_indices().skip(1) {
-                match (escaped, ch) {
-                    (true, _) => escaped = false,
-                    (false, '\\') => escaped = true,
-                    (false, '"') => {
-                        end = Some(i);
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            let end = end.ok_or_else(|| anyhow!("-c {setting:?}: unterminated quote"))?;
-            segment = serde_json::from_str::<String>(&rest[..=end]).with_context(|| format!("-c {setting:?}"))?;
-            rest = &rest[end + 1..];
+            let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+            segment = stream
+                .next()
+                .expect("the segment starts with a quote")
+                .with_context(|| format!("-c {setting:?}"))?;
+            rest = &rest[stream.byte_offset()..];
         } else {
             let end = rest.find(['.', '=']).unwrap_or(rest.len());
             segment = rest[..end].to_string();
@@ -467,10 +457,19 @@ mod tests {
 
     #[test]
     fn key_segments() {
-        let (k, v) = split_setting("mount.\"a.b\".source=/x=y").unwrap();
-        assert_eq!(k, ["mount", "a.b", "source"]);
+        let (k, v) = split_setting(r#"mount."a.b=c\"d\\e\u00e9".source=/x=y"#).unwrap();
+        assert_eq!(k, ["mount", "a.b=c\"d\\e\u{e9}", "source"]);
         assert_eq!(v, "/x=y");
-        assert!(split_setting("mount..x=1").is_err());
-        assert!(split_setting("\"open=1").is_err());
+        assert_eq!(split_setting(r#""a.b=c"="#).unwrap(), (vec!["a.b=c".into()], ""));
+        for setting in [
+            "mount..x=1",
+            r#""open=1"#,
+            r#""bad\q"=1"#,
+            r#"""=1"#,
+            r#""ok"x=1"#,
+            r#""ok" =1"#,
+        ] {
+            assert!(split_setting(setting).is_err(), "{setting:?}");
+        }
     }
 }

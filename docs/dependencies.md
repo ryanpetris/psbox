@@ -56,6 +56,8 @@ or updating one.
 | `memchr` | 2.8.4 | Unlicense OR MIT |  |
 | `memmap2` | 0.9.12 | MIT OR Apache-2.0 |  |
 | `once_cell` | 1.21.4 | MIT OR Apache-2.0 |  |
+| `oxiri` | 0.3.1 | MIT OR Apache-2.0 | yes |
+| `percent-encoding` | 2.3.2 | MIT OR Apache-2.0 | yes |
 | `pkg-config` | 0.3.34 | MIT OR Apache-2.0 |  |
 | `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 |  |
 | `quick-xml` | 0.41.0 | MIT |  |

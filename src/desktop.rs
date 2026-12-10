@@ -35,6 +35,10 @@ pub struct Entry {
 
 pub const MAIN: &str = "Desktop Entry";
 
+pub fn group_name(line: &str) -> Option<&str> {
+    line.strip_prefix('[')?.strip_suffix(']')
+}
+
 impl Entry {
     /// An empty entry: just the `[Desktop Entry]` section.
     pub fn new() -> Self {
@@ -52,9 +56,8 @@ impl Entry {
             preamble: Vec::new(),
             sections: Vec::new(),
         };
-        for raw in text.lines() {
-            let line = raw.trim();
-            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+        for line in text.lines().map(str::trim) {
+            if let Some(name) = group_name(line) {
                 entry.sections.push(Section {
                     name: name.to_string(),
                     lines: Vec::new(),
@@ -80,7 +83,7 @@ impl Entry {
                 bail!("invalid line in [{}]: {line:?}", section.name);
             }
         }
-        if !entry.sections.iter().any(|s| s.name == MAIN) {
+        if !entry.has_section(MAIN) {
             bail!("no [{MAIN}] section");
         }
         Ok(entry)
@@ -234,7 +237,7 @@ pub fn escape_list(items: &[String]) -> Result<String> {
 
 /// Decodes a string value written as `escape` writes it. Any other escape
 /// is an error, as it is for GLib.
-fn unescape(value: &str) -> Result<String> {
+pub fn unescape(value: &str) -> Result<String> {
     let mut out = String::new();
     let mut chars = value.chars();
     while let Some(c) = chars.next() {

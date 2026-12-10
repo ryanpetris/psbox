@@ -939,6 +939,32 @@ mod tests {
     }
 
     #[test]
+    fn maps_local_file_uris_without_losing_path_bytes() {
+        let out = map_file_results(
+            &FakeHost,
+            response(
+                0,
+                &[
+                    "file://localhost/home/u/a%FF%23%25.txt",
+                    "file://remote/home/u/secret.txt",
+                    "file:///home/u/%2E%2E/secret.txt",
+                    "file:///home/u/a%2Fb",
+                    "file:///home/u/a?query",
+                ],
+            ),
+            FileRequest::Open,
+        );
+        assert_eq!(uris(&out), vec!["file:///run/user/1000/doc/open/a%FF%23%25.txt"]);
+
+        let saved = map_file_results(
+            &FakeHost,
+            response(0, &["file:/home/u/a%FF%23%25.txt"]),
+            FileRequest::Save,
+        );
+        assert_eq!(uris(&saved), vec!["file:///run/user/1000/doc/save/a%FF%23%25.txt"]);
+    }
+
+    #[test]
     fn screenshots_are_exposed_or_withheld() {
         let shot = |uri: &str| {
             let mut results = Value::Dict("s".into(), "v".into(), vec![]);
@@ -950,6 +976,7 @@ mod tests {
             Some(&Value::Str("file:///run/user/1000/doc/open/shot.png".into()))
         );
         assert_eq!(shot("file:///forbidden/shot.png")[1].dict_get("uri"), None);
+        assert_eq!(shot("file:///home/u/shot.png#fragment")[1].dict_get("uri"), None);
     }
 
     #[test]

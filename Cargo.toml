@@ -18,6 +18,8 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 clap_complete = { version = "=4.6.12", features = ["unstable-dynamic"] }
 libc = "0.2.191"
+oxiri = "=0.3.1"
+percent-encoding = "=2.3.2"
 rsjsonnet-lang = "0.5.1"
 sctk-adwaita = { version = "0.12.0", default-features = false, features = ["skrifa"] }
 serde = { version = "1.0.230", features = ["derive"] }

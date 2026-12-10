@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use crate::desktop::{group_name, unescape};
 use crate::portal::activation_allowed;
 use crate::sys::mount::{PointKind, make_point, symlink_at, write_at};
 
@@ -51,9 +52,27 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// The `Name=` of a D-Bus `.service` file.
-fn service_name(text: &str) -> Option<&str> {
-    text.lines().find_map(|l| l.trim().strip_prefix("Name=")).map(str::trim)
+/// Reads the first `Name` and `Exec` in the first service group.
+/// The daemon validates the rest of the file.
+fn service_name(text: &str) -> Option<String> {
+    if text.contains('\0') {
+        return None;
+    }
+    let mut lines = text.split(['\r', '\n']);
+    lines.find(|line| group_name(line) == Some("D-BUS Service"))?;
+    let pairs = lines
+        .take_while(|line| group_name(line).is_none())
+        .filter_map(|line| line.split_once('='));
+    let value = |key| {
+        let (_, raw) = pairs.clone().find(|(k, _)| k.trim_end_matches(' ') == key)?;
+        unescape(raw.trim_start_matches(' ')).ok()
+    };
+    value("Exec")?;
+    value("Name")
+}
+
+fn service_allowed(text: &str, talk: &[String]) -> bool {
+    service_name(text).is_some_and(|name| activation_allowed(&name) && !talk.contains(&name))
 }
 
 /// Writes the configuration and the filtered service directory, through
@@ -72,7 +91,7 @@ pub fn prepare(root: BorrowedFd<'_>, paths: &BusPaths, home: &Path, talk: &[Stri
                 continue;
             }
             let Ok(text) = fs::read_to_string(&path) else { continue };
-            if service_name(&text).is_some_and(|n| activation_allowed(n) && !talk.iter().any(|t| t == n)) {
+            if service_allowed(&text, talk) {
                 symlink_at(&path, services_dir.as_fd(), &entry.file_name())
                     .with_context(|| format!("link {}", services.join(entry.file_name()).display()))?;
             }
@@ -101,11 +120,44 @@ mod tests {
 
     #[test]
     fn parses_service_names() {
+        let text = "[Other]\r\nName=org.example.Other\r\n[D-BUS Service]\r\n\x0c\r\n\
+                    Name[de]\r\nName  =  org.example.First\r\nName=org.example.Second\r\nExec=/bin/false\r\n\
+                    [D-BUS Service]\r\nName=org.example.Third\r\nExec=/bin/false\r\n";
+        assert_eq!(service_name(text).as_deref(), Some("org.example.First"));
+        let mixed = "[Other]\nName=org.example.Other\r[D-BUS Service]\rName=org.example.Mixed\nExec=/bin/false";
+        assert_eq!(service_name(mixed).as_deref(), Some("org.example.Mixed"));
         assert_eq!(
-            service_name("[D-BUS Service]\nName=ca.desrt.dconf\nExec=/usr/lib/dconf-service\n"),
-            Some("ca.desrt.dconf")
+            service_name("[D-BUS Service]\nName=\torg.example.App\\s \nExec=/bin/false\n").as_deref(),
+            Some("\torg.example.App  ")
         );
-        assert_eq!(service_name("[D-BUS Service]\nExec=x\n"), None);
+    }
+
+    #[test]
+    fn skips_service_files_without_usable_required_fields() {
+        for text in [
+            "[Other]\nName=org.example.App\nExec=/bin/false\n",
+            "[D-BUS Service] \nName=org.example.App\nExec=/bin/false\n",
+            "[D-BUS Service]\n\"Name\"=org.example.App\nExec=/bin/false\n",
+            "[D-BUS Service]\nName=org.example.App\n",
+            "[D-BUS Service]\nName=org.example.App\\q\nExec=/bin/false\n",
+            "[D-BUS Service]\nName=org.example.App\nExec=\\q\n",
+            "[D-BUS Service]\nExec=/bin/false\n[D-BUS Service]\nName=org.example.App\nExec=/bin/false\n",
+        ] {
+            assert_eq!(service_name(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn filters_by_the_name_the_daemon_uses() {
+        let service = "[D-BUS Service]\nName=org.example.App\nExec=/bin/false\n";
+        assert!(service_allowed(service, &[]));
+        assert!(!service_allowed(service, &["org.example.App".into()]));
+        let portal = "Name=org.freedesktop.portal.Desktop\n";
+        assert!(!service_allowed(
+            &service.replace("Name=", &format!("{portal}Name=")),
+            &[]
+        ));
+        assert!(service_allowed(&format!("{service}{portal}"), &[]));
     }
 
     #[test]
@@ -126,7 +178,7 @@ mod tests {
         {
             let text = fs::read_to_string(entry.path()).unwrap();
             assert!(
-                activation_allowed(service_name(&text).unwrap()),
+                activation_allowed(&service_name(&text).unwrap()),
                 "{:?}",
                 entry.file_name()
             );
