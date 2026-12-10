@@ -20,7 +20,7 @@
 //! expects them from. Calls to those names are forwarded unfiltered through
 //! the same per-client host connection; signals from them are not.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::Shutdown;
 use std::num::NonZeroU32;
@@ -69,11 +69,18 @@ enum Via {
     Talk(usize),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestKind {
+    File(FileRequest),
+    PickColor,
+    /// The host portal cancels an OpenURI request if its caller leaves.
+    OpenUri,
+}
+
 struct Pending {
     caller_serial: Option<NonZeroU32>,
-    file: Option<FileRequest>,
+    request: Option<RequestKind>,
     via: Via,
-    opens: bool,
     closes: Option<String>,
 }
 
@@ -92,16 +99,7 @@ struct PortalState {
 #[derive(Default)]
 struct Requests {
     pending: HashMap<NonZeroU32, Pending>,
-    files: HashMap<String, FileRequest>,
-    /// The host portal cancels these OpenURI requests if its caller leaves.
-    open: HashSet<String>,
-}
-
-impl Requests {
-    fn retire(&mut self, path: &str) -> Option<FileRequest> {
-        self.open.remove(path);
-        self.files.remove(path)
-    }
+    handles: HashMap<String, RequestKind>,
 }
 
 struct Talk {
@@ -160,7 +158,9 @@ impl Client {
     fn close_if_done(&self) {
         if self.gone.load(Ordering::Acquire) {
             let r = self.requests.lock().unwrap();
-            if r.open.is_empty() && !r.pending.values().any(|p| p.opens) {
+            if !r.handles.values().any(|kind| *kind == RequestKind::OpenUri)
+                && !r.pending.values().any(|p| p.request == Some(RequestKind::OpenUri))
+            {
                 self.close();
             }
         }
@@ -425,13 +425,17 @@ impl Gateway {
         // Install reply routing before the send so an immediate reply can
         // find it, and release the lock so departure can interrupt the send.
         if expects || closes {
+            let request = match (via, interface, member) {
+                (Via::Portal, Some(portal::OPEN_URI_IFACE), _) => Some(RequestKind::OpenUri),
+                (Via::Portal, Some("org.freedesktop.portal.Screenshot"), "PickColor") => Some(RequestKind::PickColor),
+                _ => file.map(RequestKind::File),
+            };
             client.requests.lock().unwrap().pending.insert(
                 serial,
                 Pending {
                     caller_serial: expects.then(|| h.primary().serial_num()),
-                    file,
+                    request,
                     via,
-                    opens: via == Via::Portal && interface == Some(portal::OPEN_URI_IFACE),
                     closes: closes.then(|| path.to_owned()),
                 },
             );
@@ -676,16 +680,11 @@ impl Gateway {
         let mut tracked = None;
         let body = msg.body();
         if valid && msg.message_type() == Type::MethodReturn {
-            if (p.opens || p.file.is_some())
+            if let Some(kind) = p.request
                 && let Ok(handle) = body.deserialize::<ObjectPath<'_>>()
             {
                 if client.owners.lock().unwrap()[portal::PORTAL_NAME].sent(msg) {
-                    if let Some(kind) = p.file {
-                        r.files.insert(handle.as_str().into(), kind);
-                    }
-                    if p.opens {
-                        r.open.insert(handle.as_str().into());
-                    }
+                    r.handles.insert(handle.as_str().into(), kind);
                     tracked = Some(handle);
                 } else {
                     stale_handle = true;
@@ -694,7 +693,7 @@ impl Gateway {
                 && body.signature() == &Signature::Unit
                 && client.owners.lock().unwrap()[portal::PORTAL_NAME].sent(msg)
             {
-                r.retire(path);
+                r.handles.remove(path);
             }
         }
         drop(r);
@@ -736,7 +735,7 @@ impl Gateway {
         })();
         if let Err(e) = &result {
             if let Some(handle) = tracked {
-                client.requests.lock().unwrap().retire(handle.as_str());
+                client.requests.lock().unwrap().handles.remove(handle.as_str());
                 client.close_if_done();
             }
             let _ = self.error_for_call(client, &p, FAILED, &format!("{e:#}"));
@@ -745,16 +744,11 @@ impl Gateway {
     }
 
     fn end_requests(&self, client: &Client) {
-        let ended = {
-            let mut r = client.requests.lock().unwrap();
-            let mut ended = std::mem::take(&mut r.open);
-            ended.extend(r.files.drain().map(|(path, _)| path));
-            ended
-        };
+        let ended = std::mem::take(&mut client.requests.lock().unwrap().handles);
         if client.gone.load(Ordering::Acquire) {
             return;
         }
-        for path in ended {
+        for path in ended.into_keys() {
             let path = portal::swap_sender(&path, &client.host_seg, &client.private_seg).unwrap_or(path);
             let out = Message::signal(path.as_str(), REQUEST, "Response")
                 .destination(client.name.as_str())
@@ -776,8 +770,8 @@ impl Gateway {
         if !client.owners.lock().unwrap()[service].sent(msg) {
             return Ok(());
         }
-        let file = if iface == REQUEST && member == "Response" {
-            client.requests.lock().unwrap().retire(path)
+        let request = if iface == REQUEST && member == "Response" {
+            client.requests.lock().unwrap().handles.remove(path)
         } else {
             None
         };
@@ -785,9 +779,9 @@ impl Gateway {
             client.close_if_done();
             return Ok(());
         }
-        let args = match file {
-            Some(kind) => map_file_results(self.host.as_ref(), msg, kind)?,
-            None => None,
+        let args = match request {
+            Some(RequestKind::File(kind)) => map_file_results(self.host.as_ref(), msg, kind)?,
+            _ => None,
         };
         let args = portal::rewrite_body(msg, args, &client.host_seg, &client.private_seg)?;
         let rewritten = portal::swap_sender(path, &client.host_seg, &client.private_seg);

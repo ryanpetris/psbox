@@ -62,12 +62,13 @@ The test starts two disposable `dbus-daemon` session buses (`host` and
 `private`) under `/tmp` and attaches the gateway between them with a
 `dbus.talk` name. It checks per-client host connections and portal identity
 registration, bidirectional file-descriptor passing on `dbus.talk`,
-`FileChooser` request/response path and URI rewriting, portal owner
-replacement with queued `OpenURI` calls, host connection retention for open
-`OpenURI` requests after client departure, `Response` code `2` signals for
-open `FileChooser` and `Screenshot.Screenshot` requests on portal
-replacement or host bus disconnect, and `NoReply` errors when the host bus
-disconnects.
+`FileChooser` request/response path and URI rewriting, `Screenshot.PickColor`
+RGB responses, portal owner replacement with queued `OpenURI` calls,
+`OpenURI`-only host connection retention after client departure (not
+`FileChooser` or `Screenshot.PickColor`), directed `Response` code `2`
+signals for open `FileChooser`, `Screenshot.Screenshot`, and
+`Screenshot.PickColor` requests on portal replacement or host bus
+disconnect, and `NoReply` errors when the host bus disconnects.
 
 ## Session bus activation test
 
@@ -197,6 +198,7 @@ Verified beyond the unit tests on Linux 7.2 with GNOME, unless an entry notes an
 | Waiting `FileChooser.OpenFile` and `Screenshot.Screenshot` calls with returned handles in a named sandbox when a disposable host portal exits | Both receive `Response(2, {})` on their own request paths (native release and static `x86_64` binaries) |
 | Stacked live mounts at one destination: `umount` top mount, then replace the configured parent mount on live reload | Reveals the lower mount in file contents and `status`, and reattaches it on reload (native debug binary) |
 | `psbox umount` on a portal-exposed `0xff` filename beside a sibling `U+FFFD` file | Detaches only the `0xff` file; the `U+FFFD` file stays readable until detached separately (native debug binary) |
+| Waiting `Screenshot.PickColor` call with a returned handle in a disposable sandbox when a test portal exits | Receives `Response(2, {})` on its own request path (native debug binary); RGB responses, portal replacement, host bus disconnect, and `OpenURI`-only post-departure retention are tracked in `gateway::integration::two_private_buses` |
 
 ## Host checklist
 

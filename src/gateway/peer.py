@@ -159,14 +159,13 @@ def run(directory, daemon):
     def transfer(client, label, destination=TALK):
         call(client, label, destination, "/test", TALK, "Transfer", "sh", label, fd_with(label.encode()))
 
-    def file_request(client, service, sender, token, screenshot=False):
+    def request(client, service, sender, token, member="OpenFile"):
         options = {"handle_token": token}
-        if screenshot:
-            call(client, token, PORTAL, DESKTOP, SCREENSHOT, "Screenshot", "sa{sv}", "", options)
-            message = arrival(service, "Screenshot")
+        if member == "OpenFile":
+            call(client, token, PORTAL, DESKTOP, FILE_CHOOSER, member, "ssa{sv}", "", "Choose", options)
         else:
-            call(client, token, PORTAL, DESKTOP, FILE_CHOOSER, "OpenFile", "ssa{sv}", "", "Choose", options)
-            message = arrival(service, "OpenFile")
+            call(client, token, PORTAL, DESKTOP, SCREENSHOT, member, "sa{sv}", "", options)
+        message = arrival(service, member)
         assert (message.get_sender(), message.get_destination()) == (sender, service.get_unique_name())
         reply(service, message, "o", path_for(sender, token))
         path = path_for(client.get_unique_name(), token)
@@ -204,7 +203,7 @@ def run(directory, daemon):
         assert contents(fd) == ("out " + label).encode()
 
     private_name = first.get_unique_name()
-    private_path = file_request(first, host, first_host, "file")
+    private_path = request(first, host, first_host, "file")
     assert private_path != path_for(first_host, "file")
     call(first, "close_after_selection", PORTAL, private_path, REQUEST, "Close")
     close = arrival(host, "Close")
@@ -218,14 +217,22 @@ def run(directory, daemon):
     assert signal.get_args_list() == [0, {"uris": ["file:///sandbox/selected%20file"]}]
     receive("close_after_selection", unknown_method)
 
-    closed_path = file_request(first, host, first_host, "closed_file")
+    color_path = request(first, host, first_host, "picked", "PickColor")
+    rgb = dbus.Struct((0.25, 0.5, 0.75), signature="ddd")
+    respond(host, first_host, "picked", {"color": rgb})
+    signal = take(signals, "PickColor Response")
+    assert (signal.get_destination(), signal.get_path()) == (private_name, color_path)
+    assert signal.get_member() == "Response" and signal.get_signature() == "ua{sv}"
+    assert signal.get_args_list() == [0, {"color": rgb}]
+
+    closed_path = request(first, host, first_host, "closed_file")
     call(first, "close_file", PORTAL, closed_path, REQUEST, "Close")
     close = arrival(host, "Close")
     assert close.get_path() == path_for(first_host, "closed_file")
     reply(host, close)
     receive("close_file")
 
-    closed_path = file_request(first, host, first_host, "closed_screenshot", screenshot=True)
+    closed_path = request(first, host, first_host, "closed_screenshot", "Screenshot")
     close = wire.MethodCallMessage(PORTAL, closed_path, REQUEST, "Close")
     close.set_no_reply(True)
     first.send_message(close)
@@ -233,8 +240,9 @@ def run(directory, daemon):
     assert close.get_path() == path_for(first_host, "closed_screenshot") and not close.get_no_reply()
     reply(host, close)
 
-    file_path = file_request(first, host, first_host, "replaced_file")
-    screenshot_path = file_request(first, host, first_host, "replaced_screenshot", screenshot=True)
+    file_path = request(first, host, first_host, "replaced_file")
+    screenshot_path = request(first, host, first_host, "replaced_screenshot", "Screenshot")
+    color_path = request(first, host, first_host, "replaced_color", "PickColor")
     call(first, "close_failed", PORTAL, screenshot_path, REQUEST, "Close")
     host.send_message(wire.ErrorMessage(arrival(host, "Close"), unknown_method, "close failed"))
     receive("close_failed", unknown_method)
@@ -271,7 +279,7 @@ def run(directory, daemon):
 
     # A host reply received after NameOwnerChanged lets the gateway observe the new owner.
     notification_barrier(first)
-    ended(first, file_path, screenshot_path)
+    ended(first, file_path, screenshot_path, color_path)
     reply(host, late, "o", path_for(first_host, "late"))
     receive("late", "org.freedesktop.DBus.Error.Failed", portal_owner)
     cancelled_error = "org.freedesktop.portal.Error.Cancelled"
@@ -305,6 +313,7 @@ def run(directory, daemon):
     assert chooser.get_sender() == second_host
     reply(replacement, chooser, "o", path_for(second_host, "departing_file"))
     assert receive("departing_file") == [path_for(second.get_unique_name(), "departing_file")]
+    request(second, replacement, second_host, "departing_color", "PickColor")
     # The gateway observes the OpenURI callers' departures before this one.
     second.close()
     wait_for(lambda: not host.name_has_owner(second_host), "chooser client's host connection to close")
@@ -322,11 +331,12 @@ def run(directory, daemon):
     third_host = register.get_sender()
     reply(replacement, register)
     assert arrival(host, "Transfer").get_sender() == third_host
-    file_path = file_request(third, replacement, third_host, "disconnected_file")
-    screenshot_path = file_request(third, replacement, third_host, "disconnected_screenshot", screenshot=True)
+    file_path = request(third, replacement, third_host, "disconnected_file")
+    screenshot_path = request(third, replacement, third_host, "disconnected_screenshot", "Screenshot")
+    color_path = request(third, replacement, third_host, "disconnected_color", "PickColor")
     daemon.terminate()
     receive("unfinished", "org.freedesktop.DBus.Error.NoReply", talk_owner)
-    ended(third, file_path, screenshot_path)
+    ended(third, file_path, screenshot_path, color_path)
 
 
 if __name__ == "__main__":

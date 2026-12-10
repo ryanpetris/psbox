@@ -107,7 +107,7 @@ names the config lists in `dbus.talk` (see below):
 | Account, Email, FileChooser, GlobalShortcuts, Inhibit, MemoryMonitor, NetworkMonitor, Notification, OpenURI, PowerProfileMonitor, Print, ProxyResolver, Secret, Settings, Trash | Forwarded: the methods xdg-desktop-portal 1.22 defines for each, such as `OpenURI.OpenDirectory`, which shows a folder in the host file manager without asking; a method psbox does not list, including one a later portal adds, is refused |
 | `OpenURI.OpenURI` | Only `http`, `https`, and `mailto` |
 | `OpenURI.OpenFile` | Forced `ask`: the host always asks which app opens the file |
-| Screenshot | Forced `interactive`; the image is made visible like a file-chooser result |
+| Screenshot | `Screenshot` is forced `interactive` and its image is made visible like a file-chooser result; `PickColor` returns the RGB color normally |
 | ScreenCast | `persist_mode` and `restore_token` removed |
 | FileChooser | Sandbox paths in options removed, and `SaveFiles` refused unless the names to save are plain file names; the chosen files are made visible (existing writable shares are reused, otherwise the file is mounted at `$XDG_RUNTIME_DIR/doc/<n>/<name>`; save dialogs create the file first) |
 | Camera | Only with the `camera` device class |
