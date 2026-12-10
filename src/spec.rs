@@ -593,7 +593,7 @@ impl Spec {
         name: &str,
         host: &HostEnv,
         forbidden: &[PathBuf],
-        before_read: Option<&(dyn Fn(&Path) + Sync)>,
+        before_read: Option<&dyn Fn(&Path)>,
     ) -> std::result::Result<Loaded, LoadFailure> {
         let fail = |error: anyhow::Error| LoadFailure {
             error,

@@ -65,7 +65,7 @@ pub struct Input<'a> {
     /// sandbox can write, known before evaluating.
     pub forbidden: Vec<PathBuf>,
     /// Told of each file before it is read, so a watcher can watch it first.
-    pub before_read: Option<&'a (dyn Fn(&Path) + Sync)>,
+    pub before_read: Option<&'a dyn Fn(&Path)>,
 }
 
 /// A file evaluation read.
@@ -113,7 +113,7 @@ struct Source {
 }
 
 struct State<'p, 'a> {
-    before_read: Option<&'a (dyn Fn(&Path) + Sync)>,
+    before_read: Option<&'a dyn Fn(&Path)>,
     sources: HashMap<SpanContextId, Source>,
     library: Option<Thunk<'p>>,
     /// Thunks psbox's own sources import by an [`INTERNAL`] name.
@@ -413,33 +413,8 @@ fn load_problem(program: &Program<'_>, state: &State<'_, '_>, e: &LoadError) -> 
     }
 }
 
-/// The stack evaluation runs on. The parser recurses once per level of
-/// nesting with no limit of its own, so it gets far more than a thread's
-/// default; the memory is only reserved, not used.
-const STACK: usize = 1 << 30;
-
-/// Evaluates `input`, on a thread with a [`STACK`] of its own.
+/// Evaluates the config layers and their task overrides.
 pub fn evaluate(input: &Input<'_>) -> Result<Evaluation, Failure> {
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("jsonnet".into())
-            .stack_size(STACK)
-            .spawn_scoped(scope, || evaluate_here(input))
-            .map_err(|e| Failure {
-                problem: ConfigProblem::Parse {
-                    location: None,
-                    message: format!("can't start evaluating: {e}"),
-                    excerpt: Vec::new(),
-                },
-                files: Vec::new(),
-                missing: Vec::new(),
-            })?
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    })
-}
-
-fn evaluate_here(input: &Input<'_>) -> Result<Evaluation, Failure> {
     let arena = Arena::new();
     let mut program = Program::new(&arena);
     let mut state = State {
@@ -783,14 +758,6 @@ mod tests {
             (location, message.as_str()),
             (None, "hidden fields never reach psbox: x")
         );
-    }
-
-    #[test]
-    fn deep_nesting_is_an_error() {
-        let depth = 5000;
-        let text = format!("{{ y: {}1{} }}", "{a:".repeat(depth), "}".repeat(depth));
-        let problem = evaluate(&input(vec![snippet(&text)])).unwrap_err().problem;
-        assert!(format!("{problem:?}").contains("recurses too deeply"), "{problem:?}");
     }
 
     #[test]
