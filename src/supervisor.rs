@@ -93,6 +93,17 @@ impl State {
             mode,
         });
     }
+
+    fn detach_mount(&mut self, at: &Path, detach: impl FnOnce(&Path) -> io::Result<()>) -> Result<()> {
+        let idx = self
+            .mounts
+            .iter()
+            .rposition(|m| m.at == at)
+            .ok_or_else(|| anyhow!("{} is not a live mount", at.display()))?;
+        detach(&self.mounts[idx].at).context("detach")?;
+        self.mounts.remove(idx);
+        Ok(())
+    }
 }
 
 struct Supervisor {
@@ -1450,14 +1461,10 @@ impl Supervisor {
     }
 
     fn umount(&self, at: &Path) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
-        let idx = state
-            .mounts
-            .iter()
-            .position(|m| m.at == at)
-            .ok_or_else(|| anyhow!("{} is not a live mount", at.display()))?;
-        inject::detach(self.init_pidfd.as_fd(), &state.mounts[idx].at).context("detach")?;
-        state.mounts.remove(idx);
+        self.state
+            .lock()
+            .unwrap()
+            .detach_mount(at, |dst| inject::detach(self.init_pidfd.as_fd(), dst))?;
         eprintln!("psbox[{}]: unmounted {}", self.key(), at.display());
         Ok(())
     }
@@ -2078,6 +2085,34 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         assert!(!mount_root(mount::open_dir(&dir).unwrap().as_fd()).unwrap());
         fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn umount_removes_only_the_newest_record_after_detach() {
+        let at = Path::new(OsStr::from_bytes(b"/doc/1/notes-\xff"));
+        let other_at = Path::new("/doc/1/notes-\u{fffd}");
+        let old = Path::new("/old");
+        let new = Path::new("/new");
+        let other = Path::new("/other");
+        let mut state = State::default();
+        state.record_mount(old, at, MountMode::ReadOnly);
+        state.record_mount(new, at, MountMode::ReadWrite);
+        state.record_mount(other, other_at, MountMode::ReadWrite);
+
+        assert!(
+            state
+                .detach_mount(at, |_| Err(io::Error::from_raw_os_error(libc::EBUSY)))
+                .is_err()
+        );
+        assert!(state.mounts.iter().map(|m| m.host.as_path()).eq([old, new, other]));
+
+        state
+            .detach_mount(at, |dst| {
+                assert_eq!(dst.as_os_str().as_bytes(), at.as_os_str().as_bytes());
+                Ok(())
+            })
+            .unwrap();
+        assert!(state.mounts.iter().map(|m| m.host.as_path()).eq([old, other]));
     }
 
     #[test]

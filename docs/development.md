@@ -175,6 +175,7 @@ Verified beyond the unit tests on Linux 7.2 with GNOME, unless an entry notes an
 | Native device monitor fixture (`make test/devices`) with notifications over 8 KiB on libudev 262 and Debian libudev 252 | Works; final property intact on add (10189 bytes) and remove (10192 bytes), with device node, alias, tags, and cleanup checked |
 | `psbox run` with an 81920-byte argument in a private named sandbox | Accepted and delivered intact on initial start and reactivation |
 | Waiting `FileChooser.OpenFile` and `Screenshot.Screenshot` calls with returned handles in a named sandbox when a disposable host portal exits | Both receive `Response(2, {})` on their own request paths (native release and static `x86_64` binaries) |
+| Stacked live mounts at one destination: `umount` top mount, then replace the configured parent mount on live reload | Reveals the lower mount in file contents and `status`, and reattaches it on reload (native debug binary) |
 
 ## Host checklist
 
