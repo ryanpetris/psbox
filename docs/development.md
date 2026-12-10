@@ -69,6 +69,26 @@ open `FileChooser` and `Screenshot.Screenshot` requests on portal
 replacement or host bus disconnect, and `NoReply` errors when the host bus
 disconnects.
 
+## Session bus activation test
+
+Run the ignored session bus activation test with:
+
+```sh
+cargo test --lib bus::tests::activates_services_in_directory_order -- --ignored --exact
+```
+
+It needs `dbus-daemon` and `dbus-send`.
+
+The test writes a disposable bus configuration under `/tmp` with separate
+filtered directories for `/usr/local/share/dbus-1/services` and
+`/usr/share/dbus-1/services` alongside a sandbox
+`~/.local/share/dbus-1/services`, starts `dbus-daemon`, and calls
+`StartServiceByName` through `dbus-send`. It checks actual service
+activation, same-basename coexistence across the two host service
+directories, and directory precedence in the order
+`/usr/local/share/dbus-1/services`, `/usr/share/dbus-1/services`, and
+`~/.local/share/dbus-1/services`.
+
 ## Fuzzing
 
 `fuzz/` is a separate crate (its own workspace) with libFuzzer targets for
@@ -137,7 +157,7 @@ Verified beyond the unit tests on Linux 7.2 with GNOME, unless an entry notes an
 | Device hotplug: a security key plugged in while a browser runs appears in the sandbox and works for passkeys | Works |
 | Idle stop after `idle-timeout` with no workload; socket kept for the next launch | Works |
 | GTK 4 apps on headless GNOME Shell through the forwarded Wayland socket, rendering on the GPU | Works |
-| Private session bus per sandbox; portal services not activated inside | Works; disposable named sandbox startup and reactivation both answer `ListNames` after readiness |
+| Private session bus per sandbox; portal services not activated inside | Works; disposable named sandbox startup and reactivation both answer `ListNames` after readiness; `bus::tests::activates_services_in_directory_order` passes, activating `org.example.Local`, `org.example.System`, `org.example.Override`, and `org.example.Home` with same-basename coexistence and directory precedence |
 | GNOME app identity: GTK apps report their real app id and group under their desktop entries | Works |
 | Gateway: Settings, Inhibit, notifications (tagged with the app id), file chooser (a host file mounted at `$XDG_RUNTIME_DIR/doc/1/<name>`) | Work |
 | Gateway: `Background`, `DynamicLauncher`, `file://` in `OpenURI`, other bus names | Refused and logged |

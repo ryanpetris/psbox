@@ -16,9 +16,6 @@ use crate::sys::mount::{PointKind, make_point, symlink_at, write_at};
 
 const TEMPLATE: &str = include_str!("assets/session-bus.conf");
 
-/// Host directories whose services may be activated in the sandbox.
-const SERVICE_DIRS: [&str; 2] = ["/usr/share/dbus-1/services", "/usr/local/share/dbus-1/services"];
-
 /// Paths of the bus as seen inside the sandbox.
 #[derive(Debug, Clone)]
 pub struct BusPaths {
@@ -75,16 +72,26 @@ fn service_allowed(text: &str, talk: &[String]) -> bool {
     service_name(text).is_some_and(|name| activation_allowed(&name) && !talk.contains(&name))
 }
 
-/// Writes the configuration and the filtered service directory, through
+/// Writes the configuration and filtered service directories, through
 /// `root`, a descriptor for the sandbox root. Names in `talk` belong to the
 /// host (through the gateway) and are never activated inside.
 pub fn prepare(root: BorrowedFd<'_>, paths: &BusPaths, home: &Path, talk: &[String]) -> Result<()> {
+    prepare_from_host(root, paths, home, talk, Path::new("/"))
+}
+
+fn prepare_from_host(root: BorrowedFd<'_>, paths: &BusPaths, home: &Path, talk: &[String], host: &Path) -> Result<()> {
     let config_dir = paths.config.parent().expect("config has a parent");
     let services = config_dir.join("services");
-    let services_dir = make_point(root, in_root(&services), PointKind::Dir)
-        .with_context(|| format!("create {}", services.display()))?;
-    for dir in SERVICE_DIRS {
-        let Ok(entries) = fs::read_dir(dir) else { continue };
+    for (name, source) in [
+        ("local", "usr/local/share/dbus-1/services"),
+        ("system", "usr/share/dbus-1/services"),
+    ] {
+        let destination = services.join(name);
+        let dir = make_point(root, in_root(&destination), PointKind::Dir)
+            .with_context(|| format!("create {}", destination.display()))?;
+        let Ok(entries) = fs::read_dir(host.join(source)) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("service") {
@@ -92,8 +99,8 @@ pub fn prepare(root: BorrowedFd<'_>, paths: &BusPaths, home: &Path, talk: &[Stri
             }
             let Ok(text) = fs::read_to_string(&path) else { continue };
             if service_allowed(&text, talk) {
-                symlink_at(&path, services_dir.as_fd(), &entry.file_name())
-                    .with_context(|| format!("link {}", services.join(entry.file_name()).display()))?;
+                symlink_at(&path, dir.as_fd(), &entry.file_name())
+                    .with_context(|| format!("link {}", destination.join(entry.file_name()).display()))?;
             }
         }
     }
@@ -116,7 +123,78 @@ pub fn prepare(root: BorrowedFd<'_>, paths: &BusPaths, home: &Path, talk: &[Stri
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::symlink;
+    use std::process::{Command, Stdio};
+
+    use anyhow::ensure;
+
     use super::*;
+    use crate::sys::mount::open_dir;
+
+    const LOCAL: &str = "org.example.Local";
+    const SYSTEM: &str = "org.example.System";
+    const OVERRIDE: &str = "org.example.Override";
+    const HOME: &str = "org.example.Home";
+    const TALK: &str = "org.example.Host";
+
+    struct TestBus {
+        dir: PathBuf,
+        paths: BusPaths,
+    }
+
+    impl TestBus {
+        fn new(tag: &str, sender: &Path) -> Result<Self> {
+            let dir = Path::new("/tmp").join(format!("psbox-bus-{tag}-{}", std::process::id()));
+            fs::create_dir(&dir)?;
+            let bus = Self {
+                paths: BusPaths::new(&dir.join("run")),
+                dir,
+            };
+            let host = bus.dir.join("host");
+            let home = bus.dir.join("home");
+            let local = host.join("usr/local/share/dbus-1/services");
+            let system = host.join("usr/share/dbus-1/services");
+            let home_services = home.join(".local/share/dbus-1/services");
+            for dir in [&local, &system, &home_services] {
+                fs::create_dir_all(dir)?;
+            }
+
+            let service = |dir: &Path, file: &str, name: &str, activates| {
+                let exec = if activates {
+                    format!(
+                        "\"{}\" --session --sender={name} --type=method_call \
+                         --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetId",
+                        sender.display()
+                    )
+                } else {
+                    "/bin/false".into()
+                };
+                fs::write(dir.join(file), format!("[D-BUS Service]\nName={name}\nExec={exec}\n"))
+            };
+
+            service(&local, "same.service", LOCAL, true)?;
+            service(&system, "same.service", SYSTEM, true)?;
+            service(&local, "local-override.service", OVERRIDE, true)?;
+            service(&system, "system-override.service", OVERRIDE, false)?;
+            service(&home_services, "system.service", SYSTEM, false)?;
+            service(&home_services, "home.service", HOME, true)?;
+            for dir in [&local, &system] {
+                service(dir, "portal.service", "org.freedesktop.portal.Desktop", false)?;
+                service(dir, "talk.service", TALK, false)?;
+            }
+
+            let root = open_dir(Path::new("/"))?;
+            prepare_from_host(root.as_fd(), &bus.paths, &home, &[TALK.into()], &host)?;
+            Ok(bus)
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
 
     #[test]
     fn parses_service_names() {
@@ -161,38 +239,86 @@ mod tests {
     }
 
     #[test]
-    fn prepares_filtered_services_and_config() {
-        let view = std::env::temp_dir().join(format!("psbox-bus-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&view);
-        fs::create_dir_all(&view).unwrap();
-        let paths = BusPaths::new(Path::new("/run/user/1000"));
-        let root = crate::sys::mount::open_dir(&view).unwrap();
-        prepare(root.as_fd(), &paths, Path::new("/home/u"), &[]).unwrap();
-        let config = fs::read_to_string(view.join(in_root(&paths.config))).unwrap();
-        assert!(config.contains("<listen>unix:path=/run/user/1000/bus</listen>"));
-        assert!(config.contains("<servicedir>/run/user/1000/psbox/dbus/services</servicedir>"));
+    fn prepares_filtered_services_and_config() -> Result<()> {
+        let bus = TestBus::new("prepare", Path::new("/bin/true"))?;
+        let config = fs::read_to_string(&bus.paths.config)?;
+        assert!(config.contains(&format!("<listen>{}</listen>", bus.paths.address())));
         assert!(!config.contains("standard_session_servicedirs"));
-        for entry in fs::read_dir(view.join("run/user/1000/psbox/dbus/services"))
-            .unwrap()
-            .flatten()
-        {
-            let text = fs::read_to_string(entry.path()).unwrap();
-            assert!(
-                activation_allowed(&service_name(&text).unwrap()),
-                "{:?}",
-                entry.file_name()
-            );
+        let services = bus.dir.join("run/psbox/dbus/services");
+        assert_eq!(
+            config
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("<servicedir>"))
+                .collect::<Vec<_>>(),
+            [
+                format!("<servicedir>{}/local</servicedir>", services.display()),
+                format!("<servicedir>{}/system</servicedir>", services.display()),
+                format!(
+                    "<servicedir>{}/home/.local/share/dbus-1/services</servicedir>",
+                    bus.dir.display()
+                ),
+            ]
+        );
+        for (name, source) in [("local", "usr/local/share"), ("system", "usr/share")] {
+            let dir = services.join(name);
+            let original = bus.dir.join("host").join(source).join("dbus-1/services");
+            assert_eq!(fs::read_dir(&dir)?.count(), 2);
+            for file in ["same.service".into(), format!("{name}-override.service")] {
+                assert_eq!(fs::read_link(dir.join(&file))?, original.join(&file));
+            }
         }
-        assert_eq!(paths.address(), "unix:path=/run/user/1000/bus");
 
-        // A symlink planted where the config goes is refused, not followed.
-        let planted = std::env::temp_dir().join(format!("psbox-bus-planted-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&planted);
-        fs::create_dir_all(planted.join("run/user")).unwrap();
-        std::os::unix::fs::symlink(&view, planted.join("run/user/1000")).unwrap();
-        let root = crate::sys::mount::open_dir(&planted).unwrap();
-        assert!(prepare(root.as_fd(), &paths, Path::new("/home/u"), &[]).is_err());
-        fs::remove_dir_all(&planted).unwrap();
-        fs::remove_dir_all(&view).unwrap();
+        let planted = bus.dir.join("planted");
+        fs::create_dir_all(planted.join("run/psbox/dbus/services"))?;
+        symlink(&bus.dir, planted.join("run/psbox/dbus/services/local"))?;
+        let root = open_dir(&planted)?;
+        let paths = BusPaths::new(Path::new("/run"));
+        assert!(prepare(root.as_fd(), &paths, Path::new("/home/test"), &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires dbus-daemon and dbus-send"]
+    fn activates_services_in_directory_order() -> Result<()> {
+        let sender = crate::plan::find_in_path("dbus-send")
+            .context("find dbus-send")?
+            .canonicalize()?;
+        let bus = TestBus::new("activate", &sender)?;
+        let mut daemon = Command::new("dbus-daemon")
+            .args(["--nofork", "--print-address=1", "--config-file"])
+            .arg(&bus.paths.config)
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("start a disposable session bus")?;
+        let mut ready = BufReader::new(daemon.stdout.take().expect("stdout is piped"));
+        let result = (|| {
+            let mut address = String::new();
+            ready.read_line(&mut address)?;
+            ensure!(address.starts_with(&bus.paths.address()), "session bus did not start");
+            for name in [LOCAL, SYSTEM, OVERRIDE, HOME] {
+                let reply = Command::new(&sender)
+                    .arg(format!("--bus={}", address.trim_end()))
+                    .args([
+                        "--print-reply",
+                        "--reply-timeout=5000",
+                        "--dest=org.freedesktop.DBus",
+                        "/org/freedesktop/DBus",
+                        "org.freedesktop.DBus.StartServiceByName",
+                        &format!("string:{name}"),
+                        "uint32:0",
+                    ])
+                    .output()?;
+                ensure!(
+                    reply.status.success() && String::from_utf8_lossy(&reply.stdout).trim_end().ends_with("uint32 1"),
+                    "activate {name}: {}",
+                    String::from_utf8_lossy(&reply.stderr)
+                );
+            }
+            Ok(())
+        })();
+        let _ = daemon.kill();
+        daemon.wait()?;
+        result
     }
 }

@@ -333,7 +333,8 @@ if __name__ == "__main__":
     DBusGMainLoop(set_as_default=True)
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="psbox-gateway-") as tmp:
         directory = Path(tmp)
-        (directory / "services").mkdir()
+        for source in ("local", "system"):
+            (directory / "services" / source).mkdir(parents=True)
         with bus(directory, "host") as daemon, bus(directory, "private"):
             print(tmp, flush=True)
             if sys.stdin.readline() == "ready\n":

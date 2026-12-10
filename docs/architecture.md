@@ -232,9 +232,14 @@ and [Linux netlink](https://github.com/torvalds/linux/blob/master/net/netlink/af
 ## D-Bus
 
 Each sandbox with the private bus (`dbus.mode: 'portal'`) runs a private
-`dbus-daemon` in `infra/bus` with a psbox-written configuration. Its activatable services
-are links to the host's `/usr/share/dbus-1/services` files minus portals and
-`dbus.talk` names, plus the sandbox's own `~/.local/share/dbus-1/services`. A plain private bus
+`dbus-daemon` in `infra/bus` with a psbox-written configuration. Its
+activatable services come from separate filtered directories of links to
+eligible host `.service` files (minus portals, notifications,
+`org.freedesktop.systemd1`, and `dbus.talk` names), with
+`/usr/local/share/dbus-1/services` before `/usr/share/dbus-1/services`,
+followed by the sandbox's own `~/.local/share/dbus-1/services`; keeping the
+host directories separate lets files with the same basename and different
+service names coexist. A plain private bus
 would activate `xdg-desktop-portal` inside the sandbox from the host's
 service files; leaving portal services out makes portal names always reach
 the gateway.
