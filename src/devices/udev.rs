@@ -1,4 +1,4 @@
-//! Bounded libudev wire messages and netlink sockets.
+//! Libudev wire messages and bounded incoming netlink sockets.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -9,7 +9,6 @@ use crate::sys::cvt_int;
 
 const HEADER: usize = 40;
 const MAX_IN: usize = 65536;
-const MAX_OUT: usize = 8192;
 const MAGIC: u32 = 0xfeedcafe;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -345,12 +344,6 @@ fn encode(dev: &Device, action: &str, seq: u64) -> io::Result<Vec<u8>> {
         if !valid_key(&k) || v.contains('\0') {
             return Err(invalid());
         }
-        if out.len() + k.len() + v.len() + 2 > MAX_OUT {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "udev notification exceeds 8192 bytes",
-            ));
-        }
         out.extend_from_slice(k.as_bytes());
         out.push(b'=');
         out.extend_from_slice(v.as_bytes());
@@ -360,7 +353,7 @@ fn encode(dev: &Device, action: &str, seq: u64) -> io::Result<Vec<u8>> {
     out[8..12].copy_from_slice(&MAGIC.to_be_bytes());
     out[12..16].copy_from_slice(&(HEADER as u32).to_ne_bytes());
     out[16..20].copy_from_slice(&(HEADER as u32).to_ne_bytes());
-    let len = (out.len() - HEADER) as u32;
+    let len = u32::try_from(out.len() - HEADER).map_err(|_| invalid())?;
     out[20..24].copy_from_slice(&len.to_ne_bytes());
     out[24..28].copy_from_slice(&hash(&dev.subsystem).to_be_bytes());
     out[28..32].copy_from_slice(&dev.props.get("DEVTYPE").map_or(0, |v| hash(v)).to_be_bytes());
@@ -459,8 +452,11 @@ mod tests {
         for prefix in [".INPUT_CLASS=", "ID_PROCESSING=", "UDEV_WORKER_"] {
             assert!(!props.iter().any(|p| p.starts_with(prefix)), "{prefix}");
         }
-        d.props.insert("ID_LARGE".into(), "x".repeat(MAX_OUT));
-        assert_eq!(encode(&d, "add", 9).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        d.props.insert("ID_LARGE".into(), "x".repeat(8192));
+        d.props.insert("ZZ_TAIL".into(), "last".into());
+        let out = encode(&d, "add", 9).unwrap();
+        assert!(out.len() > 8192);
+        assert!(out.ends_with(b"ZZ_TAIL=last\0"));
     }
 
     #[test]

@@ -74,10 +74,14 @@ fn fixture_host() -> Result<HostPaths> {
     symlink(&sys, host.sys_dev_char.join("1:3"))?;
     symlink("/sys/class/input", sys.join("subsystem"))?;
     fs::write(sys.join("uevent"), "MAJOR=1\nMINOR=3\nDEVNAME=input/event6\n")?;
-    fs::write(
-        host.udev_data.join("c1:3"),
+    let mut record = String::from(
         "I:1234\nE:ID_INPUT_JOYSTICK=1\nE:WL_SEAT=game\nE:PAD-PROFILE=usb\nG:old\nG:seat\nQ:seat\nS:input/by-id/pad\n",
-    )?;
+    );
+    for n in 0..16 {
+        record.push_str(&format!("E:ZZ_PADDING_{n:02}={}\n", "x".repeat(600)));
+    }
+    record.push_str("E:ZZ_TAIL=end-of-oversized-record\n");
+    fs::write(host.udev_data.join("c1:3"), record)?;
     let tree = mount::clone_tree(Path::new("/dev/null"), false)?;
     let point = mount::make_point(
         mount::open_dir(&host.dev)?.as_fd(),

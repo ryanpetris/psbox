@@ -79,18 +79,23 @@ hidden = "/dev/.psbox/c1-3"
 
 def event(expected, seq):
     assert select.select([fd(wanted)], [], [], 5)[0], f"no libudev {expected!r}"
+    with socket.socket(fileno=os.dup(fd(wanted))) as sock:
+        size, _, _, _ = sock.recvmsg_into([bytearray(1)], 0, socket.MSG_PEEK | socket.MSG_TRUNC)
+    assert size > 8192, f"{expected!r} notification is only {size} bytes"
     device = receive(wanted)
     assert device, f"libudev rejected {expected!r} (errno {C.get_errno()})"
     assert action(device) == expected and seqnum(device) == seq
     assert subsystem(device) == b"input" and devnode(device) == node
     assert devpath(device) == b"/devices/virtual/input/event6"
     for key, value in [(b"ID_INPUT_JOYSTICK", b"1"), (b"WL_SEAT", b"game"),
-                       (b"USEC_INITIALIZED", b"1234"), (b"DEVLINKS", alias)]:
+                       (b"USEC_INITIALIZED", b"1234"), (b"DEVLINKS", alias),
+                       (b"ZZ_TAIL", b"end-of-oversized-record")]:
         assert property_value(device, key) == value, (expected, key, property_value(device, key))
     assert has_tag(device, b"seat") and has_current_tag(device, b"seat")
     assert has_tag(device, b"old") and not has_current_tag(device, b"old")
     assert not select.select(quiet, [], [], 0)[0], "unexpected monitor received the event"
     unref(device)
+    print(f"libudev {expected.decode()} packet: {size} bytes, ZZ_TAIL intact", flush=True)
 
 
 control.send(b"listening")

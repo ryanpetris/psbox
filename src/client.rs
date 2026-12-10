@@ -369,7 +369,7 @@ mod tests {
             ("LANG".into(), OsString::from_vec(vec![0xff])),
             (OsString::from_vec(b"LC_\xff".to_vec()), "ignored".into()),
             ("SSH_AUTH_SOCK".into(), "socket".into()),
-            ("UNRELATED".into(), "x".repeat(protocol::MAX_MESSAGE).into()),
+            ("UNRELATED".into(), "x".repeat(80 * 1024).into()),
         ]);
         let (a, b) = Seqpacket::pair().unwrap();
         protocol::send(

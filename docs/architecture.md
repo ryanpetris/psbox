@@ -74,10 +74,13 @@ Supervisors get the user manager's environment (for example
 psbox@<key>`.
 
 Clients and supervisors talk over the `SOCK_SEQPACKET` socket: one JSON
-message per packet, with file descriptors (the command's stdio) passed as
-`SCM_RIGHTS`. A launch client sends only allowlisted environment variables
-(see [configuration.md](configuration.md#environment)), and the supervisor
-checks them on receipt.
+message per packet, sized from the kernel on receive, with file descriptors
+(the command's stdio) passed as `SCM_RIGHTS`. If a task's exit reply hits the
+kernel's packet limit (`EMSGSIZE`), the supervisor resends the exit status
+with a warning in place of the writable share list. A launch client sends
+only allowlisted environment variables (see
+[configuration.md](configuration.md#environment)), and the supervisor checks
+them on receipt.
 
 ## Plans and the startup check
 
@@ -199,9 +202,10 @@ properties from sysfs and the udev database, including `PRODUCT`, `BUSNUM`,
 `LIBINPUT_*`, and `WL_SEAT`, and omits internal properties and event bookkeeping.
 Current sysfs supplies optional identity such as `DEVTYPE` and `DRIVER`.
 `UDEV_DATABASE_VERSION=1` preserves the distinction between `TAGS` and
-`CURRENT_TAGS`. Packets larger than 8192 bytes and all send errors are
-reported. A send failure leaves a valid mount in place. Remove notifications
-use cached metadata even when host sysfs and database records are gone.
+`CURRENT_TAGS`. Both add and remove send failures are logged, and a failed
+add notification keeps the published device mounted. A remove notification
+is sent only after detach succeeds and uses cached metadata even when host
+sysfs and database records are gone.
 
 Failed link publication rolls back the mount and any links already made.
 The supervisor sends remove only for a device that was fully published

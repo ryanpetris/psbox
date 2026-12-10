@@ -207,7 +207,28 @@ impl Seqpacket {
         Ok(())
     }
 
-    /// Receives one message. Returns `Ok(None)` at end of stream.
+    /// Peeks at the next packet's length without receiving its descriptors.
+    /// Zero can mean an empty packet or EOF. No other reader may consume
+    /// the packet between this call and `recv`.
+    pub fn peek_len(&self) -> io::Result<usize> {
+        // SAFETY: a zero-length read does not need a buffer. MSG_TRUNC
+        // returns the full packet length and MSG_PEEK leaves it queued.
+        let n = unsafe {
+            libc::recv(
+                self.0.as_raw_fd(),
+                std::ptr::null_mut(),
+                0,
+                libc::MSG_PEEK | libc::MSG_TRUNC,
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(n as usize)
+    }
+
+    /// Receives one message. Returns `Ok(None)` at EOF or after consuming
+    /// an empty packet without descriptors.
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<Option<(usize, Vec<OwnedFd>)>> {
         let mut iov = libc::iovec {
             iov_base: buf.as_mut_ptr().cast(),

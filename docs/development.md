@@ -34,13 +34,15 @@ access to `/dev/null`, `unshare` with `--keep-caps`, GNU `timeout`, Python 3 wit
 applies to this fixture. The distribution packages run the ordinary Cargo
 test suite.
 
-The sender receives a processed event on a private test network, reads
-fixture sysfs and udev records, and publishes a bind mount
+The sender receives a processed event exceeding 8 KiB on a private test
+network, reads fixture sysfs and udev records, and publishes a bind mount
 of `/dev/null` as a gamepad. A capability-free libudev monitor opens the
-event node and its alias on add. It checks the subsystem, properties,
-current and historical tags, and the cached remove after detach. A forced
-detach failure leaves the listener running until cleanup succeeds. Separate
-network namespaces keep both directions of test traffic off the host.
+event node and its alias on add. It measures both the add packet and the
+cached remove packet after detach above that threshold, and checks each
+packet's subsystem, properties (including the final property), and current
+and historical tags. A forced detach failure leaves the listener running
+until cleanup succeeds. Separate network namespaces keep both directions of
+test traffic off the host.
 
 This test covers device publication and monitor delivery. Physical input
 and RetroArch controller discovery require a real controller and application.
@@ -148,6 +150,8 @@ Verified beyond the unit tests on Linux 7.2 with GNOME, unless an entry notes an
 | Portal methods from inside a sandbox: `Settings.ReadOne`, `OpenURI.SchemeSupported`, `NetworkMonitor.GetConnectivity`, a property read; an unlisted `Settings.Write` | Forwarded; the unlisted method refused and logged |
 | `psbox check` on Linux 7.2 | Kernel and user namespaces reported from the real kernel and a real namespace |
 | Task removed from config while running (Linux 7.3) | Running instance's existing overlay still refreshes; nonzero exit status preserved |
+| Native device monitor fixture (`make test/devices`) with notifications over 8 KiB on libudev 262 and Debian libudev 252 | Works; final property intact on add (10189 bytes) and remove (10192 bytes), with device node, alias, tags, and cleanup checked |
+| `psbox run` with an 81920-byte argument in a private named sandbox | Accepted and delivered intact on initial start and reactivation |
 
 ## Host checklist
 

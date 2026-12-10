@@ -10,8 +10,6 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::spec::{MountMode, Network};
 use crate::sys::fd::Seqpacket;
 
-pub const MAX_MESSAGE: usize = 64 * 1024;
-
 /// An app to start (the default app when `None`). With `exec`, `args` is
 /// the whole command line; the app only supplies its environment and portal
 /// identity.
@@ -220,9 +218,6 @@ pub struct PublishedDevice {
 
 pub fn send<T: Serialize>(sock: &Seqpacket, msg: &T, fds: &[BorrowedFd<'_>]) -> io::Result<()> {
     let data = serde_json::to_vec(msg).map_err(io::Error::other)?;
-    if data.len() > MAX_MESSAGE {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "message too large"));
-    }
     sock.send(&data, fds)
 }
 
@@ -234,7 +229,7 @@ pub fn send_exit(sock: &Seqpacket, code: Option<i32>, signal: Option<i32>, task_
         task_hosts,
     };
     match send(sock, &response(Ok(task_hosts.to_vec())), &[]) {
-        Err(e) if e.kind() == io::ErrorKind::InvalidInput || e.raw_os_error() == Some(libc::EMSGSIZE) => send(
+        Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => send(
             sock,
             &response(Err("the task's writable share list is too large".into())),
             &[],
@@ -243,9 +238,10 @@ pub fn send_exit(sock: &Seqpacket, code: Option<i32>, signal: Option<i32>, task_
     }
 }
 
-/// Receives one message. `Ok(None)` means the peer closed the connection.
+/// Receives one message. The socket must have a single reader. Returns
+/// `Ok(None)` at EOF or after consuming an empty packet without descriptors.
 pub fn recv<T: DeserializeOwned>(sock: &Seqpacket) -> io::Result<Option<(T, Vec<OwnedFd>)>> {
-    let mut buf = vec![0u8; MAX_MESSAGE];
+    let mut buf = vec![0; sock.peek_len()?];
     let Some((n, fds)) = sock.recv(&mut buf)? else {
         return Ok(None);
     };
@@ -256,29 +252,25 @@ pub fn recv<T: DeserializeOwned>(sock: &Seqpacket) -> io::Result<Option<(T, Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::os::fd::{AsFd, AsRawFd};
+
+    const LARGE_MESSAGE: usize = 80 * 1024;
 
     #[test]
-    fn exit_reports_task_shares_or_a_size_warning_without_losing_status() {
+    fn exit_reports_task_shares_that_fit_in_the_socket() {
         let (a, b) = Seqpacket::pair().unwrap();
-        let hosts = vec!["/srv/share".to_string()];
+        let name = "x".repeat(LARGE_MESSAGE / 1024);
+        let hosts = (0..1024).map(|i| format!("/srv/{i}/{name}")).collect::<Vec<_>>();
         send_exit(&a, Some(7), None, &hosts).unwrap();
         assert!(matches!(
             recv::<Response>(&b).unwrap().unwrap().0,
             Response::Exited { code: Some(7), signal: None, task_hosts: Ok(sent) } if sent == hosts
         ));
-
-        let hosts = vec![format!("/{}", "x".repeat(MAX_MESSAGE))];
-        send_exit(&a, None, Some(libc::SIGTERM), &hosts).unwrap();
-        assert!(matches!(
-            recv::<Response>(&b).unwrap().unwrap().0,
-            Response::Exited { code: None, signal: Some(libc::SIGTERM), task_hosts: Err(why) } if why.contains("too large")
-        ));
     }
 
     #[test]
     fn exit_keeps_status_when_the_socket_rejects_the_packet_size() {
-        use std::os::fd::AsRawFd;
-
         let (a, b) = Seqpacket::pair().unwrap();
         let size: libc::c_int = 4096;
         // SAFETY: setsockopt reads a c_int from a pointer valid for the call.
@@ -294,7 +286,7 @@ mod tests {
             },
             0
         );
-        let hosts = vec![format!("/{}", "x".repeat(MAX_MESSAGE / 2))];
+        let hosts = vec![format!("/{}", "x".repeat(LARGE_MESSAGE))];
         let response = Response::Exited {
             code: Some(17),
             signal: None,
@@ -344,27 +336,48 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_with_fds() {
+    fn large_request_round_trip_with_a_descriptor_then_eof() {
         let (a, b) = Seqpacket::pair().unwrap();
-        let req = Request::Mount {
-            host: "/h".into(),
-            at: "/a".into(),
-            mode: MountMode::ReadOnly,
-        };
-        use std::os::fd::AsFd;
-        send(&a, &req, &[a.as_fd()]).unwrap();
-        let (got, fds): (Request, _) = recv(&b).unwrap().unwrap();
-        assert!(matches!(
-            got,
-            Request::Mount {
-                mode: MountMode::ReadOnly,
-                ..
-            }
-        ));
-        assert_eq!(fds.len(), 1);
-        // The received descriptor is another reference to `a`.
-        drop(fds);
+        let (reader, mut writer) = io::pipe().unwrap();
+        writer.write_all(b"pipe content").unwrap();
+        drop(writer);
+
+        let arg = "x".repeat(LARGE_MESSAGE);
+        let req = Request::Spawn(Spawn {
+            app: None,
+            args: vec![arg.clone()],
+            env: BTreeMap::new(),
+            cwd: "/".into(),
+            exec: false,
+        });
+        send(&a, &req, &[reader.as_fd()]).unwrap();
+        drop(reader);
         drop(a);
+
+        let (got, fds) = recv::<Request>(&b).unwrap().unwrap();
+        assert!(matches!(got, Request::Spawn(Spawn { args, .. }) if args == [arg]));
+        let [fd]: [OwnedFd; 1] = fds.try_into().expect("one descriptor");
+        // SAFETY: F_GETFD reads flags from the open descriptor.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+
+        let mut content = String::new();
+        std::fs::File::from(fd).read_to_string(&mut content).unwrap();
+        assert_eq!(content, "pipe content");
+        assert!(recv::<Request>(&b).unwrap().is_none());
+    }
+
+    #[test]
+    fn recv_consumes_empty_packets_with_or_without_descriptors() {
+        let (a, b) = Seqpacket::pair().unwrap();
+        a.send(&[], &[]).unwrap();
+        a.send(&[], &[b.as_fd()]).unwrap();
+        send(&a, &Request::Status, &[]).unwrap();
+        drop(a);
+
+        assert!(recv::<Request>(&b).unwrap().is_none());
+        assert_eq!(recv::<Request>(&b).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(matches!(recv::<Request>(&b).unwrap().unwrap().0, Request::Status));
         assert!(recv::<Request>(&b).unwrap().is_none());
     }
 }
