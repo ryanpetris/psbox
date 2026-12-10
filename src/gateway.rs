@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, bail};
 use zbus::fdo::ConnectionCredentials;
 use zbus::message::{Flags, Sequence, Type};
-use zbus::{Connection, Message, ObjectPath, OwnedVariant, Structure, Variant, block_on};
+use zbus::{Connection, Message, ObjectPath, OwnedVariant, Signature, Structure, Variant, block_on};
 
 use crate::portal::{self, FileRequest, GATEWAY_NAMES, Policy, Verdict};
 use connection::{BUS_NAME, BUS_PATH, Incoming};
@@ -70,10 +70,11 @@ enum Via {
 }
 
 struct Pending {
-    caller_serial: NonZeroU32,
+    caller_serial: Option<NonZeroU32>,
     file: Option<FileRequest>,
     via: Via,
     opens: bool,
+    closes: Option<String>,
 }
 
 #[derive(Default)]
@@ -94,6 +95,13 @@ struct Requests {
     files: HashMap<String, FileRequest>,
     /// The host portal cancels these OpenURI requests if its caller leaves.
     open: HashSet<String>,
+}
+
+impl Requests {
+    fn retire(&mut self, path: &str) -> Option<FileRequest> {
+        self.open.remove(path);
+        self.files.remove(path)
+    }
 }
 
 struct Talk {
@@ -398,19 +406,33 @@ impl Gateway {
         if let Some(i) = interface {
             builder = builder.interface(i);
         }
-        let out = connection::relay(builder, msg, args)?;
-        let serial = out.primary_header().serial_num();
         let expects = expects_reply(msg);
+        let closes = via == Via::Portal
+            && interface == Some(REQUEST)
+            && member == "Close"
+            && msg.body().signature() == &Signature::Unit;
+        let out = if closes && !expects {
+            // The host's Close reply orders retirement after any preceding Response.
+            let flags = h.primary().flags() - Flags::NO_REPLY_EXPECTED;
+            builder
+                .endian(h.primary().endian_sig().into())
+                .with_flags(flags)
+                .build(&())?
+        } else {
+            connection::relay(builder, msg, args)?
+        };
+        let serial = out.primary_header().serial_num();
         // Install reply routing before the send so an immediate reply can
         // find it, and release the lock so departure can interrupt the send.
-        if expects {
+        if expects || closes {
             client.requests.lock().unwrap().pending.insert(
                 serial,
                 Pending {
-                    caller_serial: h.primary().serial_num(),
+                    caller_serial: expects.then(|| h.primary().serial_num()),
                     file,
                     via,
                     opens: via == Via::Portal && interface == Some(portal::OPEN_URI_IFACE),
+                    closes: closes.then(|| path.to_owned()),
                 },
             );
         }
@@ -420,9 +442,6 @@ impl Gateway {
             if !expects || removed.is_some() {
                 return Err(e.into());
             }
-        } else if via == Via::Portal && interface == Some(REQUEST) && member == "Close" {
-            client.requests.lock().unwrap().open.remove(path);
-            client.close_if_done();
         }
         Ok(())
     }
@@ -599,8 +618,7 @@ impl Gateway {
                         owner.unique = (!new.is_empty()).then_some(new);
                         drop(owners);
                         if name == portal::PORTAL_NAME && !old.is_empty() {
-                            self.end_open_requests(client);
-                            client.requests.lock().unwrap().files.clear();
+                            self.end_requests(client);
                             client.close_if_done();
                         }
                     }
@@ -638,12 +656,14 @@ impl Gateway {
                 self.reply_error(Via::Portal, &msg, NO_REPLY, "the host bus connection closed");
             }
         }
-        self.end_open_requests(client);
+        self.end_requests(client);
     }
 
     fn error_for_call(&self, client: &Client, p: &Pending, name: &str, text: &str) -> Result<()> {
-        let out = Message::error_for_serial(client.name.as_str(), p.caller_serial, name).build(&text)?;
-        block_on(self.conn(p.via).send(&out))?;
+        if let Some(serial) = p.caller_serial {
+            let out = Message::error_for_serial(client.name.as_str(), serial, name).build(&text)?;
+            block_on(self.conn(p.via).send(&out))?;
+        }
         Ok(())
     }
 
@@ -653,20 +673,28 @@ impl Gateway {
             return Ok(());
         };
         let mut stale_handle = false;
-        if valid
-            && msg.message_type() == Type::MethodReturn
-            && (p.opens || p.file.is_some())
-            && let Ok(handle) = msg.body().deserialize::<ObjectPath<'_>>()
-        {
-            if client.owners.lock().unwrap()[portal::PORTAL_NAME].sent(msg) {
-                if let Some(kind) = p.file {
-                    r.files.insert(handle.as_str().into(), kind);
+        let mut tracked = None;
+        let body = msg.body();
+        if valid && msg.message_type() == Type::MethodReturn {
+            if (p.opens || p.file.is_some())
+                && let Ok(handle) = body.deserialize::<ObjectPath<'_>>()
+            {
+                if client.owners.lock().unwrap()[portal::PORTAL_NAME].sent(msg) {
+                    if let Some(kind) = p.file {
+                        r.files.insert(handle.as_str().into(), kind);
+                    }
+                    if p.opens {
+                        r.open.insert(handle.as_str().into());
+                    }
+                    tracked = Some(handle);
+                } else {
+                    stale_handle = true;
                 }
-                if p.opens {
-                    r.open.insert(handle.as_str().into());
-                }
-            } else {
-                stale_handle = true;
+            } else if let Some(path) = &p.closes
+                && body.signature() == &Signature::Unit
+                && client.owners.lock().unwrap()[portal::PORTAL_NAME].sent(msg)
+            {
+                r.retire(path);
             }
         }
         drop(r);
@@ -674,6 +702,9 @@ impl Gateway {
             client.close_if_done();
             return Ok(());
         }
+        let Some(caller_serial) = p.caller_serial else {
+            return Ok(());
+        };
         if stale_handle {
             return self.error_for_call(
                 client,
@@ -691,7 +722,7 @@ impl Gateway {
                 Type::Error => Message::error(&h, h.error_name().context("host error has no name")?),
                 _ => Message::method_return(&h),
             }
-            .reply_serial(Some(p.caller_serial))
+            .reply_serial(Some(caller_serial))
             .destination(client.name.as_str());
             let args = if p.via == Via::Portal {
                 portal::rewrite_body(msg, None, &client.host_seg, &client.private_seg)?
@@ -704,13 +735,22 @@ impl Gateway {
             Ok(())
         })();
         if let Err(e) = &result {
+            if let Some(handle) = tracked {
+                client.requests.lock().unwrap().retire(handle.as_str());
+                client.close_if_done();
+            }
             let _ = self.error_for_call(client, &p, FAILED, &format!("{e:#}"));
         }
         result
     }
 
-    fn end_open_requests(&self, client: &Client) {
-        let ended = std::mem::take(&mut client.requests.lock().unwrap().open);
+    fn end_requests(&self, client: &Client) {
+        let ended = {
+            let mut r = client.requests.lock().unwrap();
+            let mut ended = std::mem::take(&mut r.open);
+            ended.extend(r.files.drain().map(|(path, _)| path));
+            ended
+        };
         if client.gone.load(Ordering::Acquire) {
             return;
         }
@@ -737,9 +777,7 @@ impl Gateway {
             return Ok(());
         }
         let file = if iface == REQUEST && member == "Response" {
-            let mut r = client.requests.lock().unwrap();
-            r.open.remove(path);
-            r.files.remove(path)
+            client.requests.lock().unwrap().retire(path)
         } else {
             None
         };

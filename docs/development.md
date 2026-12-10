@@ -64,8 +64,10 @@ The test starts two disposable `dbus-daemon` session buses (`host` and
 registration, bidirectional file-descriptor passing on `dbus.talk`,
 `FileChooser` request/response path and URI rewriting, portal owner
 replacement with queued `OpenURI` calls, host connection retention for open
-`OpenURI` requests after client departure, and `NoReply` errors when the
-host bus disconnects.
+`OpenURI` requests after client departure, `Response` code `2` signals for
+open `FileChooser` and `Screenshot.Screenshot` requests on portal
+replacement or host bus disconnect, and `NoReply` errors when the host bus
+disconnects.
 
 ## Fuzzing
 
@@ -172,6 +174,7 @@ Verified beyond the unit tests on Linux 7.2 with GNOME, unless an entry notes an
 | Task removed from config while running (Linux 7.3) | Running instance's existing overlay still refreshes; nonzero exit status preserved |
 | Native device monitor fixture (`make test/devices`) with notifications over 8 KiB on libudev 262 and Debian libudev 252 | Works; final property intact on add (10189 bytes) and remove (10192 bytes), with device node, alias, tags, and cleanup checked |
 | `psbox run` with an 81920-byte argument in a private named sandbox | Accepted and delivered intact on initial start and reactivation |
+| Waiting `FileChooser.OpenFile` and `Screenshot.Screenshot` calls with returned handles in a named sandbox when a disposable host portal exits | Both receive `Response(2, {})` on their own request paths (native release and static `x86_64` binaries) |
 
 ## Host checklist
 

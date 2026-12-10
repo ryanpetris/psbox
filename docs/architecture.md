@@ -244,13 +244,14 @@ them gets its own host connection, which registers the client's
 per-client lifetimes and portal request and session paths map one-to-one onto the
 paths the client predicted from its own name. A client's host connection
 closes when the client leaves the private bus, which ends its inhibitors
-and sessions, except that it stays until an open OpenURI request is
-answered: the host portal cancels a request whose caller disconnects, and
+and sessions; only an open OpenURI request keeps it open until answered,
+because the host portal cancels a request whose caller disconnects and
 callers such as `gdbus call` exit as soon as they have the request, which
 would close the app chooser (shown when no default app is set) before the
-user picks an app. If the host portal goes away instead, the gateway ends
-those requests with a `Response` of its own, so a client waiting for one is
-not left hanging. The gateway reads the policy
+user picks an app. If the host portal disappears or is replaced after
+returning a request handle, the gateway ends outstanding file chooser,
+screenshot, and OpenURI requests with `Response` code `2` and empty
+results, so a waiting client is not left hanging. The gateway reads the policy
 from the current plan for each call, so device-class changes (Camera,
 Realtime) apply live. The policy is in [isolation.md](isolation.md#d-bus).
 
