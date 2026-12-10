@@ -88,9 +88,10 @@ client counts, network, and X display, then the processes started for
 clients, live mounts, and published devices.
 
 `mount` attaches a host path into a running sandbox (at the same path, or
-`--at`), read-write or `--ro`; `umount` detaches it. Relative paths are
-made absolute against the current directory, and `~` against the home. File-chooser mounts and
-config changes use the same mechanism.
+`--at`), read-write or `--ro`; relative paths are made absolute against the
+current directory, and `~` against the home. `umount` detaches the top live
+mount at `<at>`, taking the exact Unix destination path (even with invalid
+UTF-8 bytes). File-chooser mounts and config changes use the same mechanism.
 
 `stop` stops a sandbox and confirms systemd has marked the service inactive
 or unloaded; if this cannot be confirmed it reports an error. `stop --all`

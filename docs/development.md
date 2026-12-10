@@ -176,6 +176,7 @@ Verified beyond the unit tests on Linux 7.2 with GNOME, unless an entry notes an
 | `psbox run` with an 81920-byte argument in a private named sandbox | Accepted and delivered intact on initial start and reactivation |
 | Waiting `FileChooser.OpenFile` and `Screenshot.Screenshot` calls with returned handles in a named sandbox when a disposable host portal exits | Both receive `Response(2, {})` on their own request paths (native release and static `x86_64` binaries) |
 | Stacked live mounts at one destination: `umount` top mount, then replace the configured parent mount on live reload | Reveals the lower mount in file contents and `status`, and reattaches it on reload (native debug binary) |
+| `psbox umount` on a portal-exposed `0xff` filename beside a sibling `U+FFFD` file | Detaches only the `0xff` file; the `U+FFFD` file stays readable until detached separately (native debug binary) |
 
 ## Host checklist
 

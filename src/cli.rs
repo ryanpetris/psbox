@@ -324,12 +324,18 @@ fn refused(e: anyhow::Error, what: String) -> anyhow::Error {
     }
 }
 
-pub fn umount(id: &Identity, at: String) -> Result<i32> {
-    client::request(id, Request::Umount { at: at.clone() })
-        .map_err(|e| refused(e, format!("couldn't unmount {} in {}", ui::tilde(&at), id.describe())))?;
+pub fn umount(id: &Identity, at: PathBuf) -> Result<i32> {
+    let place = ui::tilde(&at);
+    client::request(
+        id,
+        Request::Umount {
+            at: at.into_os_string(),
+        },
+    )
+    .map_err(|e| refused(e, format!("couldn't unmount {place} in {}", id.describe())))?;
     ui::done(format!(
         "unmounted {} in {}",
-        ui::code(ui::tilde(&at)),
+        ui::code(place),
         paint(BOLD, id.describe())
     ));
     Ok(0)

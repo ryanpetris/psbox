@@ -1,6 +1,7 @@
 //! Client/supervisor messages: one JSON object per `SOCK_SEQPACKET` packet.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::path::PathBuf;
@@ -40,7 +41,7 @@ pub enum Request {
     },
     /// Detach a mount added with `Mount`.
     Umount {
-        at: String,
+        at: OsString,
     },
     /// Replace the overlays whose source overlaps these host paths with
     /// fresh ones, after a task could write to them: an overlay does not
@@ -254,8 +255,18 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::os::fd::{AsFd, AsRawFd};
+    use std::os::unix::ffi::OsStringExt;
 
     const LARGE_MESSAGE: usize = 80 * 1024;
+
+    #[test]
+    fn umount_round_trips_destination_bytes() {
+        let (a, b) = Seqpacket::pair().unwrap();
+        let at = OsString::from_vec(b"/doc/1/notes-\xff".to_vec());
+        send(&a, &Request::Umount { at: at.clone() }, &[]).unwrap();
+        let (request, _) = recv::<Request>(&b).unwrap().unwrap();
+        assert!(matches!(request, Request::Umount { at: got } if got == at));
+    }
 
     #[test]
     fn exit_reports_task_shares_that_fit_in_the_socket() {

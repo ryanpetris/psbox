@@ -119,7 +119,9 @@ it with `move_mount`. The helper resolves every path it attaches to,
 replaces, or detaches inside the sandbox's root without following symlinks,
 so an app cannot redirect it by renaming directories. Detaching a mount
 detaches what is mounted beneath it, so mounts beneath a changed one,
-including live ones, are attached again with it.
+including live ones, are attached again with it. `umount` matches the exact
+Unix destination path (even with invalid UTF-8 bytes) and detaches the top
+live mount recorded there.
 
 Forwarded host sockets (Wayland, `pipewire-0`, `pulse/native`) are attached
 when they first appear, and re-attached when their server creates them

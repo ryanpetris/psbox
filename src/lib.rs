@@ -36,6 +36,7 @@ mod x11;
 pub mod fuzz;
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
@@ -198,7 +199,7 @@ enum Cmd {
     Umount {
         #[command(flatten)]
         target: Target,
-        at: String,
+        at: PathBuf,
     },
     /// Stop a running sandbox.
     Stop {
@@ -417,6 +418,13 @@ mod tests {
     use std::os::unix::ffi::OsStringExt;
 
     use super::*;
+
+    #[test]
+    fn umount_accepts_non_utf8_destinations() {
+        let path = OsString::from_vec(b"/doc/1/notes-\xff".to_vec());
+        let cli = Cli::try_parse_from(["psbox".into(), "umount".into(), "app".into(), path.clone()]).unwrap();
+        assert!(matches!(cli.command, Cmd::Umount { at, .. } if at.as_os_str() == path));
+    }
 
     #[test]
     fn color_arg_accepts_non_utf8_file_paths_and_stops_at_separator() {
