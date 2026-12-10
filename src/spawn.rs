@@ -50,6 +50,7 @@ const STAGE_SETNS: u32 = 1;
 const STAGE_CGROUPNS: u32 = 2;
 const STAGE_SETSID: u32 = 3;
 const STAGE_STDIO: u32 = 4;
+const STAGE_FDS: u32 = 5;
 const STAGE_SECCOMP: u32 = 6;
 const STAGE_EXEC: u32 = 7;
 
@@ -59,6 +60,7 @@ fn stage_name(stage: u32) -> &'static str {
         STAGE_CGROUPNS => "start a cgroup namespace",
         STAGE_SETSID => "start session",
         STAGE_STDIO => "set up stdio",
+        STAGE_FDS => "mark private descriptors close-on-exec",
         STAGE_SECCOMP => "apply seccomp",
         STAGE_EXEC => "exec",
         _ => "spawn",
@@ -278,12 +280,15 @@ unsafe fn child(r: &Raw<'_>) -> ! {
         }
 
         let first_private = 3 + r.n_extra as u32;
-        libc::syscall(
+        if libc::syscall(
             libc::SYS_close_range,
             first_private,
             u32::MAX,
             libc::CLOSE_RANGE_CLOEXEC,
-        );
+        ) < 0
+        {
+            fail(r, STAGE_FDS, errno());
+        }
         if libc::chdir(r.cwd.as_ptr()) < 0 {
             libc::chdir(c"/".as_ptr());
         }

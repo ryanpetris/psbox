@@ -2,7 +2,6 @@
 //! bytes to a parser that reads input psbox does not control, and must
 //! never panic, whatever the input.
 
-use crate::dbus::message::Message;
 use crate::plan::{HostEnv, Identity, Plan};
 use crate::protocol::{Request, Response};
 use crate::spec::Spec;
@@ -71,24 +70,34 @@ pub fn protocol(data: &[u8]) {
     let _ = serde_json::from_slice::<Response>(data);
 }
 
-/// A D-Bus message from a sandbox client, as the gateway sees it: parsed,
-/// its arguments decoded, checked against the portal policy, and encoded
-/// again for the host.
+/// Portal policy and request path rewriting for a D-Bus message.
 pub fn dbus_message(data: &[u8]) {
-    let Ok(msg) = Message::parse(data) else {
+    use crate::portal::{self, Policy, Verdict};
+    use zbus::{Message, message::Type};
+
+    let Ok(msg) = Message::from_parts(data.to_vec(), &mut Vec::new()) else {
         return;
     };
-    let _ = msg.args();
-    // Every optional portal on, so their checks are reached too.
-    let policy = crate::portal::Policy {
+    let _ = portal::rewrite_body(&msg, None, "1_5", "1_9");
+    if msg.message_type() != Type::MethodCall {
+        return;
+    }
+    let header = msg.header();
+    let dest = header.destination().map(|dest| dest.as_str()).unwrap_or_default();
+    let path = header.path().map(|path| path.as_str()).unwrap_or_default();
+    let Some(service) = portal::service_for(dest, ":1.0", path) else {
+        return;
+    };
+    let policy = Policy {
         camera: true,
         realtime: true,
-        ..crate::portal::Policy::default()
+        ..Policy::default()
     };
-    let _ = crate::portal::check(&policy, true, &msg);
-    let _ = crate::portal::check(&policy, false, &msg);
-    let encoded = msg.encode(1);
-    let _ = Message::parse(&encoded);
+    for identified in [true, false] {
+        if let Verdict::Forward { args: Some(args), .. } = portal::check(&policy, identified, service, &msg) {
+            let _ = portal::rewrite_body(&msg, Some(args), "1_5", "1_9");
+        }
+    }
 }
 
 /// A host desktop entry, rewritten the way `psbox install` does.

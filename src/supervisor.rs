@@ -900,6 +900,7 @@ impl Supervisor {
         // SAFETY: the closure only issues raw syscalls.
         unsafe {
             cmd.pre_exec(|| {
+                crate::sys::process::close_fds_on_exec()?;
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
                 raise_ambient(&[CAP_SYS_ADMIN, CAP_NET_ADMIN, CAP_NET_RAW, CAP_NET_BIND_SERVICE])
             });

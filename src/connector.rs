@@ -38,6 +38,7 @@ use std::path::Path;
 
 use crate::forker::Forker;
 use crate::sys::fd::{Seqpacket, poll_readable, sockaddr};
+use crate::sys::mount;
 use crate::sys::ns;
 use crate::sys::process::clone3;
 
@@ -106,7 +107,7 @@ impl Connector {
     /// sandbox init `init_pidfd` (mount, and network with `join_net`), to
     /// connect to the host bus socket `bus`.
     pub fn start(forker: &Forker, bus: &Path, init_pidfd: RawFd, join_net: bool, cgroup: &Path) -> io::Result<Self> {
-        let bus = open_socket(bus)?;
+        let bus = mount::open_source(bus, None)?;
         let (addr, len) = sockaddr(Path::new(&format!("/proc/self/fd/{}", bus.as_raw_fd())))?;
         let mut join = libc::CLONE_NEWNS;
         if join_net {
@@ -174,17 +175,6 @@ impl Connector {
     pub fn kill(&self) {
         let _ = ns::pidfd_send_signal(self.pidfd.as_fd(), libc::SIGKILL);
     }
-}
-
-/// An `O_PATH` descriptor for the socket at `path`, which `connect` accepts
-/// through `/proc/self/fd`.
-fn open_socket(path: &Path) -> io::Result<OwnedFd> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH)
-        .open(path)?;
-    Ok(file.into())
 }
 
 /// The core dump limit the connector sets, given the one it inherited: both
@@ -408,7 +398,7 @@ mod tests {
         let listener = stream_listen(&path).unwrap();
 
         // As `start` does, without the namespaces and the cgroup.
-        let bus = open_socket(&path).unwrap();
+        let bus = mount::open_source(&path, None).unwrap();
         let (addr, len) = sockaddr(Path::new(&format!("/proc/self/fd/{}", bus.as_raw_fd()))).unwrap();
         let (ctl, child_ctl) = Seqpacket::pair().unwrap();
         let old = block_dumping().unwrap();

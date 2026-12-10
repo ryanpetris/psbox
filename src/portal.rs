@@ -12,10 +12,13 @@
 //! priority, inhibiting, and the monitors. To it the others, the file
 //! chooser among them, do not exist, so toolkits use their own dialogs.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::dbus::message::Message;
-use crate::dbus::value::Value;
+use zbus::message::Body;
+use zbus::{
+    Array, Dict, Fd, Message, ObjectPath, OwnedFd, OwnedObjectPath, OwnedVariant, Signature, Structure, Type, Variant,
+};
 
 pub const PORTAL_NAME: &str = "org.freedesktop.portal.Desktop";
 pub const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -155,18 +158,19 @@ pub fn service_for(dest: &str, gateway_unique: &str, path: &str) -> Option<&'sta
     }
 }
 
-/// Whether a signal arriving on a client's host connection is passed to the
-/// client: only portal and notification signals, on their own objects. A
-/// host process can send a signal straight to any connection, so this is
-/// what keeps other services (including `dbus.talk` ones, whose signals
-/// are not forwarded) out.
-pub fn signal_forwarded(path: &str, iface: &str) -> bool {
-    let portal_object = path == PORTAL_PATH || path.starts_with(&format!("{PORTAL_PATH}/"));
-    let notifications_object = path == NOTIFICATIONS_PATH;
-    match iface {
-        "org.freedesktop.DBus.Properties" => portal_object || notifications_object,
-        NOTIFICATIONS_NAME => notifications_object,
-        i => portal_object && i.starts_with("org.freedesktop.portal."),
+/// The service whose owner may send signals on this object and interface.
+pub fn signal_service(path: &str, iface: &str) -> Option<&'static str> {
+    let properties = iface == "org.freedesktop.DBus.Properties";
+    if path == NOTIFICATIONS_PATH && (properties || iface == NOTIFICATIONS_NAME) {
+        Some(NOTIFICATIONS_NAME)
+    } else if path
+        .strip_prefix(PORTAL_PATH)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+        && (properties || iface.starts_with("org.freedesktop.portal."))
+    {
+        Some(PORTAL_NAME)
+    } else {
+        None
     }
 }
 
@@ -183,7 +187,7 @@ pub enum FileRequest {
 pub enum Verdict {
     /// Forward, with these replacement arguments when present.
     Forward {
-        args: Option<Vec<Value>>,
+        args: Option<Structure<'static>>,
         file: Option<FileRequest>,
     },
     Deny(String),
@@ -197,6 +201,13 @@ fn forward() -> Verdict {
     Verdict::Forward { args: None, file: None }
 }
 
+fn replace(args: impl Into<Structure<'static>>, file: Option<FileRequest>) -> Verdict {
+    Verdict::Forward {
+        args: Some(args.into()),
+        file,
+    }
+}
+
 fn deny(why: impl Into<String>) -> Verdict {
     Verdict::Deny(why.into())
 }
@@ -207,13 +218,17 @@ fn introspection(iface: &str) -> bool {
 
 /// Decides what to do with a method call addressed to a gateway name, on a
 /// connection with a portal identity (`identified`) or without.
-pub fn check(policy: &Policy, identified: bool, msg: &Message) -> Verdict {
-    let dest = msg.destination.as_deref().unwrap_or_default();
-    let path = msg.path.as_deref().unwrap_or_default();
-    let iface = msg.interface.as_deref().unwrap_or_default();
-    let member = msg.member.as_deref().unwrap_or_default();
+pub fn check(policy: &Policy, identified: bool, dest: &str, msg: &Message) -> Verdict {
+    let body = msg.body();
+    if body.validate().is_err() {
+        return deny("malformed arguments");
+    }
+    let header = msg.header();
+    let path = header.path().map(|p| p.as_str()).unwrap_or_default();
+    let iface = header.interface().map(|i| i.as_str()).unwrap_or_default();
+    let member = header.member().map(|m| m.as_str()).unwrap_or_default();
     match dest {
-        PORTAL_NAME if path == PORTAL_PATH => check_portal(policy, identified, msg, iface, member),
+        PORTAL_NAME if path == PORTAL_PATH => check_portal(policy, identified, &body, iface, member),
         PORTAL_NAME if path.starts_with(REQUEST_PREFIX) => match (iface, member) {
             ("org.freedesktop.portal.Request", "Close") => forward(),
             _ => deny("only org.freedesktop.portal.Request.Close on request objects"),
@@ -224,7 +239,7 @@ pub fn check(policy: &Policy, identified: bool, msg: &Message) -> Verdict {
             _ => deny("only org.freedesktop.portal.Session.Close on session objects"),
         },
         NOTIFICATIONS_NAME if path == NOTIFICATIONS_PATH => match iface {
-            "org.freedesktop.Notifications" if member == "Notify" => strip_notify_paths(msg),
+            "org.freedesktop.Notifications" if member == "Notify" => strip_notify_paths(&body),
             "org.freedesktop.Notifications" if NOTIFICATIONS_METHODS.contains(&member) => forward(),
             "org.freedesktop.DBus.Properties" if member == "Get" || member == "GetAll" => forward(),
             i if introspection(i) => forward(),
@@ -249,7 +264,17 @@ fn portal_methods(policy: &Policy, identified: bool, iface: &str) -> Option<&'st
         .map(|(_, methods)| *methods)
 }
 
-fn check_portal(policy: &Policy, identified: bool, msg: &Message, iface: &str, member: &str) -> Verdict {
+type Options = BTreeMap<String, OwnedVariant>;
+
+fn arguments<'a, T: Type + serde::Deserialize<'a>>(body: &'a Body) -> zbus::Result<T> {
+    // The wire signature must specify separate arguments, not a single struct.
+    if body.signature() != T::SIGNATURE {
+        return Err(zbus::Error::IncorrectType);
+    }
+    body.deserialize()
+}
+
+fn check_portal(policy: &Policy, identified: bool, body: &Body, iface: &str, member: &str) -> Verdict {
     if iface == "org.freedesktop.DBus.Introspectable" && !identified {
         return Verdict::Introspect;
     }
@@ -257,13 +282,14 @@ fn check_portal(policy: &Policy, identified: bool, msg: &Message, iface: &str, m
         return forward();
     }
     if iface == "org.freedesktop.DBus.Properties" {
-        let target = msg
-            .args()
-            .ok()
-            .and_then(|a| a.first().and_then(|v| v.as_str().map(str::to_string)));
-        return match (member, target) {
-            ("Get" | "GetAll", Some(t)) if portal_methods(policy, identified, &t).is_some() => forward(),
-            ("Get" | "GetAll", Some(t)) if !identified => Verdict::Missing(format!("no interface {t}")),
+        let target = match member {
+            "Get" => arguments::<(&str, &str)>(body).map(|(target, _)| target).ok(),
+            "GetAll" => arguments::<&str>(body).ok(),
+            _ => None,
+        };
+        return match target {
+            Some(t) if portal_methods(policy, identified, t).is_some() => forward(),
+            Some(t) if !identified => Verdict::Missing(format!("no interface {t}")),
             _ => deny("property access not allowed"),
         };
     }
@@ -273,12 +299,11 @@ fn check_portal(policy: &Policy, identified: bool, msg: &Message, iface: &str, m
         Some(methods) if !methods.contains(&member) => return deny(format!("{iface}.{member} is not forwarded")),
         Some(_) => {}
     }
-    let Ok(mut args) = msg.args() else {
-        return deny("malformed arguments");
-    };
     match (iface, member) {
         ("org.freedesktop.portal.OpenURI", "OpenURI") => {
-            let uri = args.get(1).and_then(Value::as_str).unwrap_or_default();
+            let Ok((_, uri, _)) = arguments::<(&str, &str, BTreeMap<&str, Variant<'_>>)>(body) else {
+                return deny("malformed arguments");
+            };
             let scheme = uri
                 .split_once(':')
                 .map(|(s, _)| s.to_ascii_lowercase())
@@ -294,70 +319,64 @@ fn check_portal(policy: &Policy, identified: bool, msg: &Message, iface: &str, m
         // Screenshot(parent_window, options): the image is made visible in
         // the sandbox like a file-chooser result.
         ("org.freedesktop.portal.Screenshot", "Screenshot") => {
-            match args.get_mut(1) {
-                Some(opts @ Value::Dict(..)) if msg.signature == "sa{sv}" => {
-                    opts.dict_set("interactive", Value::Bool(true));
-                }
-                _ => return deny("malformed arguments"),
-            }
-            Verdict::Forward {
-                args: Some(args),
-                file: Some(FileRequest::Screenshot),
-            }
+            let Ok((window, mut opts)) = arguments::<(String, Options)>(body) else {
+                return deny("malformed arguments");
+            };
+            opts.insert("interactive".into(), true.into());
+            replace((window, opts), Some(FileRequest::Screenshot))
         }
         // OpenFile(parent_window, fd, options): the host always asks which
         // app opens the file, so a sandbox cannot launch a host handler on
         // a file it wrote without the user choosing to.
         ("org.freedesktop.portal.OpenURI", "OpenFile") => {
-            match args.get_mut(2) {
-                Some(opts @ Value::Dict(..)) if msg.signature == "sha{sv}" => {
-                    opts.dict_set("ask", Value::Bool(true));
-                }
-                _ => return deny("malformed arguments"),
-            }
-            Verdict::Forward {
-                args: Some(args),
-                file: None,
-            }
+            let Ok((window, fd, mut opts)) = arguments::<(String, OwnedFd, Options)>(body) else {
+                return deny("malformed arguments");
+            };
+            opts.insert("ask".into(), true.into());
+            replace((window, Fd::from(fd), opts), None)
         }
         // No remembered selections: every screen cast asks.
         ("org.freedesktop.portal.ScreenCast", "SelectSources") => {
-            if let Some(opts) = args.get_mut(1) {
-                opts.dict_remove("persist_mode");
-                opts.dict_remove("restore_token");
-            }
-            Verdict::Forward {
-                args: Some(args),
-                file: None,
-            }
+            let Ok((session, mut opts)) = arguments::<(OwnedObjectPath, Options)>(body) else {
+                return deny("malformed arguments");
+            };
+            opts.remove("persist_mode");
+            opts.remove("restore_token");
+            replace((session, opts), None)
         }
         // MakeThreadRealtimeWithPID(process, thread, priority) and
         // MakeThreadHighPriorityWithPID(process, thread, nice): the ids are
         // the sandbox's, and the host portal finds them in the PID namespace
         // of the process that opened the host connection, which is the
         // sandbox's.
-        ("org.freedesktop.portal.Realtime", "MakeThreadRealtimeWithPID") if msg.signature == "ttu" => forward(),
-        ("org.freedesktop.portal.Realtime", "MakeThreadHighPriorityWithPID") if msg.signature == "tti" => forward(),
+        ("org.freedesktop.portal.Realtime", "MakeThreadRealtimeWithPID")
+            if body.signature() == <(u64, u64, u32)>::SIGNATURE =>
+        {
+            forward()
+        }
+        ("org.freedesktop.portal.Realtime", "MakeThreadHighPriorityWithPID")
+            if body.signature() == <(u64, u64, i32)>::SIGNATURE =>
+        {
+            forward()
+        }
         ("org.freedesktop.portal.Realtime", _) => deny("malformed arguments"),
         ("org.freedesktop.portal.FileChooser", "OpenFile" | "SaveFile" | "SaveFiles") => {
+            let Ok((window, title, mut opts)) = arguments::<(String, String, Options)>(body) else {
+                return deny("malformed arguments");
+            };
             // Sandbox paths mean nothing to the host dialog. SaveFiles'
             // `files` are the names to save in the folder the user picks.
-            if let Some(opts) = args.get_mut(2) {
-                opts.dict_remove("current_folder");
-                opts.dict_remove("current_file");
-                if opts.dict_get("files").is_some_and(|f| !plain_file_names(f)) {
-                    return deny("SaveFiles takes plain file names");
-                }
+            opts.remove("current_folder");
+            opts.remove("current_file");
+            if opts.get("files").is_some_and(|files| !plain_file_names(files)) {
+                return deny("SaveFiles takes plain file names");
             }
             let file = if member == "OpenFile" {
                 FileRequest::Open
             } else {
                 FileRequest::Save
             };
-            Verdict::Forward {
-                args: Some(args),
-                file: Some(file),
-            }
+            replace((window, title, opts), Some(file))
         }
         _ => forward(),
     }
@@ -366,41 +385,30 @@ fn check_portal(policy: &Policy, identified: bool, msg: &Message, iface: &str, m
 /// Whether `files` (the `SaveFiles` option) is a list of plain file names:
 /// byte strings, NUL-terminated as GLib sends them, with no `/` and not `.`
 /// or `..`, so each stays inside the folder the user picks.
-fn plain_file_names(files: &Value) -> bool {
-    let Value::Array(sig, names) = files else { return false };
-    let plain = |name: &Value| {
-        let Value::Array(_, bytes) = name else { return false };
-        let Some(bytes) = bytes
-            .iter()
-            .map(|b| match b {
-                Value::Byte(b) => Some(*b),
-                _ => None,
-            })
-            .collect::<Option<Vec<u8>>>()
-        else {
-            return false;
-        };
-        let name = bytes.strip_suffix(b"\0").unwrap_or(&bytes);
-        !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/') && !name.contains(&0)
+fn plain_file_names(files: &OwnedVariant) -> bool {
+    if files.value_signature() != <Vec<Vec<u8>>>::SIGNATURE {
+        return false;
+    }
+    let Ok(names) = files.try_clone().and_then(Vec::<Vec<u8>>::try_from) else {
+        return false;
     };
-    sig == "ay" && names.iter().all(plain)
+    names.iter().all(|bytes| {
+        let name = bytes.strip_suffix(b"\0").unwrap_or(bytes);
+        !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/') && !name.contains(&0)
+    })
 }
 
 /// Image and sound hints name files by path, which only make sense inside
 /// the sandbox; drop them rather than have the host read its own files.
-fn strip_notify_paths(msg: &Message) -> Verdict {
-    let Ok(mut args) = msg.args() else {
+fn strip_notify_paths(body: &Body) -> Verdict {
+    type Notify = (String, u32, String, String, String, Vec<String>, Options, i32);
+    let Ok((app, id, icon, summary, text, actions, mut hints, timeout)) = arguments::<Notify>(body) else {
         return deny("malformed arguments");
     };
-    if let Some(hints) = args.get_mut(6) {
-        hints.dict_remove("image-path");
-        hints.dict_remove("image_path");
-        hints.dict_remove("sound-file");
+    for name in ["image-path", "image_path", "sound-file"] {
+        hints.remove(name);
     }
-    Verdict::Forward {
-        args: Some(args),
-        file: None,
-    }
+    replace((app, id, icon, summary, text, actions, hints, timeout), None)
 }
 
 /// The path segment portals derive from a unique name (`:1.42` -> `1_42`).
@@ -425,26 +433,89 @@ pub fn swap_sender(path: &str, from: &str, to: &str) -> Option<String> {
     None
 }
 
-/// Rewrites request and session paths in the header and body of `msg`.
-pub fn rewrite_paths(msg: &mut Message, from: &str, to: &str) {
-    if let Some(p) = msg.path.as_deref().and_then(|p| swap_sender(p, from, to)) {
-        msg.path = Some(p);
-    }
-    if !msg.signature.contains(['o', 'v']) {
-        return;
-    }
-    let Ok(mut args) = msg.args() else { return };
+/// Rewrites request and session paths in the replacement arguments, or in the message body.
+pub fn rewrite_body(
+    msg: &Message,
+    args: Option<Structure<'static>>,
+    from: &str,
+    to: &str,
+) -> anyhow::Result<Option<Structure<'static>>> {
     let mut changed = false;
-    for a in &mut args {
-        a.map_paths(&mut |p| {
-            let r = swap_sender(p, from, to);
-            changed |= r.is_some();
-            r
-        });
+    let mut swap = |path: &str| {
+        let replacement = swap_sender(path, from, to);
+        changed |= replacement.is_some();
+        replacement
+    };
+    if let Some(args) = args {
+        return Ok(Some(map_structure(args, &mut swap)?));
     }
-    if changed {
-        msg.set_body(&args);
+
+    let body = msg.body();
+    body.validate()?;
+    if !can_contain_paths(body.signature()) {
+        return Ok(None);
     }
+    let args = map_structure(body.deserialize()?, &mut swap)?;
+    if !changed {
+        return Ok(None);
+    }
+    let owned = Variant::Structure(args).try_into_owned()?;
+    Ok(Some(Structure::try_from(owned)?))
+}
+
+fn can_contain_paths(signature: &Signature) -> bool {
+    match signature {
+        Signature::ObjectPath | Signature::Variant => true,
+        Signature::Array(child) => can_contain_paths(child.signature()),
+        Signature::Dict { key, value } => can_contain_paths(key.signature()) || can_contain_paths(value.signature()),
+        Signature::Structure(fields) => fields.iter().any(can_contain_paths),
+        _ => false,
+    }
+}
+
+fn map_structure<'a>(
+    args: Structure<'a>,
+    swap: &mut impl FnMut(&str) -> Option<String>,
+) -> zbus::Result<Structure<'a>> {
+    if !can_contain_paths(args.signature()) {
+        return Ok(args);
+    }
+    let mut out = Structure::builder();
+    for value in args.into_fields() {
+        out.push_value(map_value(value, swap)?);
+    }
+    out.build()
+}
+
+fn map_value<'a>(value: Variant<'a>, swap: &mut impl FnMut(&str) -> Option<String>) -> zbus::Result<Variant<'a>> {
+    Ok(match value {
+        Variant::ObjectPath(path) => Variant::ObjectPath(
+            swap(path.as_str())
+                .map(ObjectPath::try_from)
+                .transpose()?
+                .unwrap_or(path),
+        ),
+        Variant::Variant(inner) => Variant::Variant(Box::new(map_value(*inner, swap)?)),
+        Variant::Structure(fields) => Variant::Structure(map_structure(fields, swap)?),
+        Variant::Array(array) if can_contain_paths(array.element_signature()) => {
+            let mut out = Array::new(array.element_signature());
+            for item in array.inner() {
+                out.append(map_value(item.try_clone()?, swap)?)?;
+            }
+            Variant::Array(out)
+        }
+        Variant::Dict(dict) if can_contain_paths(dict.signature()) => {
+            let Signature::Dict { key, value } = dict.signature() else {
+                unreachable!("zbus dictionaries have a dictionary signature");
+            };
+            let mut out = Dict::new(key.signature(), value.signature());
+            for (key, value) in dict {
+                out.append(map_value(key, swap)?, map_value(value, swap)?)?;
+            }
+            Variant::Dict(out)
+        }
+        value => value,
+    })
 }
 
 /// Decodes a `file://` URI into a path.
@@ -499,36 +570,58 @@ pub fn path_to_uri(path: &Path) -> String {
 mod tests {
     use super::*;
 
-    fn call(dest: &str, path: &str, iface: &str, member: &str, args: &[Value]) -> Message {
-        let mut m = Message::method_call(dest, path, iface, member, args);
-        m.sender = Some(":1.5".into());
-        m
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    fn call(
+        dest: &str,
+        path: &str,
+        iface: &str,
+        member: &str,
+        args: &(impl serde::Serialize + zbus::DynamicType),
+    ) -> Message {
+        Message::method_call(path, member)
+            .destination(dest)
+            .interface(iface)
+            .sender(":1.5")
+            .build(args)
+            .unwrap()
     }
 
-    fn opts() -> Value {
-        Value::Dict("s".into(), "v".into(), vec![])
+    fn verdict(policy: &Policy, identified: bool, msg: &Message) -> Verdict {
+        let header = msg.header();
+        check(policy, identified, header.destination().unwrap().as_str(), msg)
     }
 
-    fn portal(iface: &str, member: &str, args: &[Value]) -> Verdict {
-        check(
+    fn portal(iface: &str, member: &str, args: &(impl serde::Serialize + zbus::DynamicType)) -> Verdict {
+        verdict(
             &Policy::default(),
             true,
             &call(PORTAL_NAME, PORTAL_PATH, iface, member, args),
         )
     }
 
+    fn option<'a>(args: &'a Structure<'static>, field: usize, name: &str) -> Option<&'a Variant<'static>> {
+        let Variant::Dict(dict) = &args.fields()[field] else {
+            panic!("expected options dictionary");
+        };
+        dict.iter().find_map(|(key, value)| match (key, value) {
+            (Variant::Str(key), Variant::Variant(value)) if key.as_str() == name => Some(value.as_ref()),
+            _ => None,
+        })
+    }
+
     #[test]
     fn plain_interfaces_forward() {
-        let args = [
-            Value::Str("org.freedesktop.appearance".into()),
-            Value::Str("color-scheme".into()),
-        ];
+        let args = ("org.freedesktop.appearance", "color-scheme");
         assert_eq!(portal("org.freedesktop.portal.Settings", "ReadOne", &args), forward());
     }
 
     #[test]
     fn only_listed_methods_forward() {
-        let fd = [Value::Str("".into()), Value::Fd(0), opts()];
+        let file = File::open("/dev/null").unwrap();
+        let fd = ("", Fd::from(&file), Options::new());
         assert_eq!(
             portal("org.freedesktop.portal.OpenURI", "OpenDirectory", &fd),
             forward()
@@ -538,11 +631,11 @@ mod tests {
             Verdict::Deny(_)
         ));
         assert!(matches!(
-            portal("org.freedesktop.portal.Settings", "Write", &[]),
+            portal("org.freedesktop.portal.Settings", "Write", &()),
             Verdict::Deny(_)
         ));
         let on = |path: String, iface: &str, member: &str| {
-            check(&Policy::default(), true, &call(PORTAL_NAME, &path, iface, member, &[]))
+            verdict(&Policy::default(), true, &call(PORTAL_NAME, &path, iface, member, &()))
         };
         let request = format!("{REQUEST_PREFIX}1_5/t");
         assert_eq!(
@@ -563,7 +656,7 @@ mod tests {
             Verdict::Deny(_)
         ));
         let notifications = |member: &str| {
-            check(
+            verdict(
                 &Policy::default(),
                 true,
                 &call(
@@ -571,7 +664,7 @@ mod tests {
                     NOTIFICATIONS_PATH,
                     "org.freedesktop.Notifications",
                     member,
-                    &[],
+                    &(),
                 ),
             )
         };
@@ -591,7 +684,7 @@ mod tests {
             "org.freedesktop.portal.Wallpaper",
             "org.freedesktop.portal.Usb",
         ] {
-            assert!(matches!(portal(iface, "Anything", &[]), Verdict::Deny(_)), "{iface}");
+            assert!(matches!(portal(iface, "Anything", &()), Verdict::Deny(_)), "{iface}");
         }
         let with_camera = Policy {
             camera: true,
@@ -602,9 +695,9 @@ mod tests {
             PORTAL_PATH,
             "org.freedesktop.portal.Camera",
             "AccessCamera",
-            &[opts()],
+            &Options::new(),
         );
-        assert_eq!(check(&with_camera, true, &m), forward());
+        assert_eq!(verdict(&with_camera, true, &m), forward());
     }
 
     #[test]
@@ -613,8 +706,8 @@ mod tests {
             realtime: true,
             ..Policy::default()
         };
-        let rt = |member: &str, args: &[Value]| {
-            check(
+        let rt = |member: &str, args: &Structure<'_>| {
+            verdict(
                 &with_realtime,
                 true,
                 &call(
@@ -626,45 +719,33 @@ mod tests {
                 ),
             )
         };
-        let args = [Value::U64(12), Value::U64(13), Value::U32(5)];
+        let args = Structure::from((12u64, 13u64, 5u32));
         assert_eq!(rt("MakeThreadRealtimeWithPID", &args), forward());
-        let nice = [Value::U64(12), Value::U64(13), Value::I32(-5)];
+        let nice = Structure::from((12u64, 13u64, -5i32));
         assert_eq!(rt("MakeThreadHighPriorityWithPID", &nice), forward());
-        // Wrong argument types, other members, and no policy are refused.
         assert!(matches!(rt("MakeThreadRealtimeWithPID", &nice), Verdict::Deny(_)));
-        assert!(matches!(rt("MakeThreadRealtime", &[Value::U64(13)]), Verdict::Deny(_)));
-        let without = call(
-            PORTAL_NAME,
-            PORTAL_PATH,
-            "org.freedesktop.portal.Realtime",
-            "MakeThreadRealtimeWithPID",
-            &args,
-        );
-        assert!(matches!(check(&Policy::default(), true, &without), Verdict::Deny(_)));
-        // Its properties are readable when it is forwarded.
+        assert!(matches!(
+            rt("MakeThreadRealtime", &Structure::from((13u64,))),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            portal("org.freedesktop.portal.Realtime", "MakeThreadRealtimeWithPID", &args),
+            Verdict::Deny(_)
+        ));
         let prop = call(
             PORTAL_NAME,
             PORTAL_PATH,
             "org.freedesktop.DBus.Properties",
             "Get",
-            &[
-                Value::Str("org.freedesktop.portal.Realtime".into()),
-                Value::Str("MaxRealtimePriority".into()),
-            ],
+            &("org.freedesktop.portal.Realtime", "MaxRealtimePriority"),
         );
-        assert_eq!(check(&with_realtime, true, &prop), forward());
-        assert!(matches!(check(&Policy::default(), true, &prop), Verdict::Deny(_)));
+        assert_eq!(verdict(&with_realtime, true, &prop), forward());
+        assert!(matches!(verdict(&Policy::default(), true, &prop), Verdict::Deny(_)));
     }
 
     #[test]
     fn open_uri_schemes() {
-        let open = |uri: &str| {
-            portal(
-                "org.freedesktop.portal.OpenURI",
-                "OpenURI",
-                &[Value::Str("".into()), Value::Str(uri.into()), opts()],
-            )
-        };
+        let open = |uri: &str| portal(OPEN_URI_IFACE, "OpenURI", &("", uri, Options::new()));
         assert_eq!(open("https://example.com"), forward());
         assert_eq!(open("MAILTO:a@b"), forward());
         assert!(matches!(open("file:///home/u/.ssh/id_ed25519"), Verdict::Deny(_)));
@@ -673,109 +754,117 @@ mod tests {
 
     #[test]
     fn screenshots_are_forced_interactive() {
-        let Verdict::Forward { args: Some(args), .. } = portal(
-            "org.freedesktop.portal.Screenshot",
-            "Screenshot",
-            &[Value::Str("".into()), {
-                let mut o = opts();
-                o.dict_set("interactive", Value::Bool(false));
-                o
-            }],
-        ) else {
+        let screenshot = "org.freedesktop.portal.Screenshot";
+        let args = ("", Options::from([("interactive".into(), false.into())]));
+        let Verdict::Forward { args: Some(args), file } = portal(screenshot, "Screenshot", &args) else {
             panic!("expected forward with new args")
         };
-        assert_eq!(args[1].dict_get("interactive"), Some(&Value::Bool(true)));
-        // The old three-argument shape is not a valid call.
-        let bad = portal(
-            "org.freedesktop.portal.Screenshot",
-            "Screenshot",
-            &[Value::Str("".into()), opts(), opts()],
-        );
+        assert_eq!(option(&args, 1, "interactive"), Some(&Variant::Bool(true)));
+        assert_eq!(file, Some(FileRequest::Screenshot));
+        let bad = portal(screenshot, "Screenshot", &("", Options::new(), Options::new()));
         assert!(matches!(bad, Verdict::Deny(_)));
+        let wrapped = portal(screenshot, "Screenshot", &(("", Options::new()),));
+        assert!(matches!(wrapped, Verdict::Deny(_)));
     }
 
     #[test]
     fn open_file_always_asks() {
-        let Verdict::Forward { args: Some(args), .. } = portal(
-            "org.freedesktop.portal.OpenURI",
-            "OpenFile",
-            &[Value::Str("".into()), Value::Fd(0), {
-                let mut o = opts();
-                o.dict_set("ask", Value::Bool(false));
-                o
-            }],
-        ) else {
-            panic!("expected forward with new args")
-        };
-        assert_eq!(args[2].dict_get("ask"), Some(&Value::Bool(true)));
+        for endian in [zbus::wire::LE, zbus::wire::BE] {
+            let (read, mut write) = UnixStream::pair().unwrap();
+            write.write_all(b"opened").unwrap();
+            drop(write);
+            let builder = || {
+                Message::method_call(PORTAL_PATH, "OpenFile")
+                    .interface(OPEN_URI_IFACE)
+                    .destination(PORTAL_NAME)
+                    .endian(endian)
+            };
+            let msg = builder()
+                .build(&("", Fd::from(&read), Options::from([("ask".into(), false.into())])))
+                .unwrap();
+            let Verdict::Forward { args: Some(args), .. } = verdict(&Policy::default(), true, &msg) else {
+                panic!("expected forward with new args")
+            };
+            drop(msg);
+            drop(read);
+            let out = builder().build(&args).unwrap();
+            let (_, fd, mut options): (String, OwnedFd, Options) = out.body().deserialize().unwrap();
+            assert!(bool::try_from(options.remove("ask").unwrap()).unwrap());
+            let mut text = String::new();
+            UnixStream::from(std::os::fd::OwnedFd::from(fd))
+                .read_to_string(&mut text)
+                .unwrap();
+            assert_eq!(text, "opened");
+        }
     }
 
     #[test]
     fn screencast_restore_tokens_are_dropped() {
-        let mut o = opts();
-        o.dict_set("persist_mode", Value::U32(2));
-        o.dict_set("restore_token", Value::Str("abc".into()));
-        o.dict_set("types", Value::U32(1));
-        let session = Value::Path(format!("{SESSION_PREFIX}1_5/s1"));
-        let Verdict::Forward { args: Some(args), .. } =
-            portal("org.freedesktop.portal.ScreenCast", "SelectSources", &[session, o])
-        else {
+        let opts = Options::from([
+            ("persist_mode".into(), 2u32.into()),
+            ("restore_token".into(), zbus::Str::from("abc").into()),
+            ("types".into(), 1u32.into()),
+        ]);
+        let session = ObjectPath::try_from(format!("{SESSION_PREFIX}1_5/s1")).unwrap();
+        let msg = call(
+            PORTAL_NAME,
+            PORTAL_PATH,
+            "org.freedesktop.portal.ScreenCast",
+            "SelectSources",
+            &(session, opts),
+        );
+        let Verdict::Forward { args: Some(args), .. } = verdict(&Policy::default(), true, &msg) else {
             panic!("expected forward")
         };
-        assert_eq!(args[1].dict_get("persist_mode"), None);
-        assert_eq!(args[1].dict_get("restore_token"), None);
-        assert_eq!(args[1].dict_get("types"), Some(&Value::U32(1)));
+        assert_eq!(option(&args, 1, "persist_mode"), None);
+        assert_eq!(option(&args, 1, "restore_token"), None);
+        assert_eq!(option(&args, 1, "types"), Some(&Variant::U32(1)));
+        let mapped = rewrite_body(&msg, Some(args), "1_5", "1_9").unwrap().unwrap();
+        assert_eq!(option(&mapped, 1, "restore_token"), None);
+        assert_eq!(
+            mapped.fields()[0],
+            Variant::ObjectPath(ObjectPath::try_from(format!("{SESSION_PREFIX}1_9/s1")).unwrap())
+        );
     }
 
     #[test]
     fn file_chooser_drops_sandbox_paths_and_tags_requests() {
-        let mut o = opts();
-        o.dict_set(
-            "current_folder",
-            Value::Array("y".into(), b"/home/u\0".iter().map(|b| Value::Byte(*b)).collect()),
-        );
-        o.dict_set("current_name", Value::Str("notes.txt".into()));
-        let v = portal(
-            "org.freedesktop.portal.FileChooser",
-            "SaveFile",
-            &[Value::Str("".into()), Value::Str("Save".into()), o],
-        );
+        let opts = Options::from([
+            (
+                "current_folder".into(),
+                Variant::new(b"/home/u\0".to_vec()).try_into().unwrap(),
+            ),
+            (
+                "current_file".into(),
+                Variant::new(b"/home/u/notes.txt\0".to_vec()).try_into().unwrap(),
+            ),
+            ("current_name".into(), zbus::Str::from("notes.txt").into()),
+        ]);
+        let v = portal("org.freedesktop.portal.FileChooser", "SaveFile", &("", "Save", opts));
         let Verdict::Forward { args: Some(args), file } = v else {
             panic!("expected forward")
         };
         assert_eq!(file, Some(FileRequest::Save));
-        assert_eq!(args[2].dict_get("current_folder"), None);
-        assert_eq!(
-            args[2].dict_get("current_name").and_then(Value::as_str),
-            Some("notes.txt")
-        );
+        assert_eq!(option(&args, 2, "current_folder"), None);
+        assert_eq!(option(&args, 2, "current_file"), None);
+        assert_eq!(option(&args, 2, "current_name"), Some(&Variant::new("notes.txt")));
     }
 
     #[test]
     fn save_files_keeps_only_plain_file_names() {
         let names = |names: &[&[u8]]| {
-            let mut o = opts();
-            o.dict_set(
-                "files",
-                Value::Array(
-                    "ay".into(),
-                    names
-                        .iter()
-                        .map(|n| Value::Array("y".into(), n.iter().map(|b| Value::Byte(*b)).collect()))
-                        .collect(),
-                ),
-            );
+            let files = Variant::new(names.iter().map(|name| name.to_vec()).collect::<Vec<_>>());
             portal(
                 "org.freedesktop.portal.FileChooser",
                 "SaveFiles",
-                &[Value::Str("".into()), Value::Str("Save".into()), o],
+                &("", "Save", Options::from([("files".into(), files.try_into().unwrap())])),
             )
         };
         let Verdict::Forward { args: Some(args), file } = names(&[b"a.txt\0", b"b.txt"]) else {
             panic!("expected forward")
         };
         assert_eq!(file, Some(FileRequest::Save));
-        assert!(args[2].dict_get("files").is_some());
+        assert!(option(&args, 2, "files").is_some());
         for bad in [&b"../x\0"[..], b"a/b\0", b"..\0", b".\0", b"\0", b"a\0b\0"] {
             assert!(matches!(names(&[b"ok\0", bad]), Verdict::Deny(_)), "{bad:?}");
         }
@@ -783,19 +872,13 @@ mod tests {
 
     #[test]
     fn properties_only_for_allowed_interfaces() {
-        let get = |iface: &str| {
-            portal(
-                "org.freedesktop.DBus.Properties",
-                "Get",
-                &[Value::Str(iface.into()), Value::Str("version".into())],
-            )
-        };
+        let get = |iface: &str| portal("org.freedesktop.DBus.Properties", "Get", &(iface, "version"));
         assert_eq!(get("org.freedesktop.portal.Settings"), forward());
         assert!(matches!(get("org.freedesktop.portal.Background"), Verdict::Deny(_)));
         let set = portal(
             "org.freedesktop.DBus.Properties",
             "Set",
-            &[Value::Str("org.freedesktop.portal.Settings".into())],
+            &"org.freedesktop.portal.Settings",
         );
         assert!(matches!(set, Verdict::Deny(_)));
     }
@@ -804,58 +887,53 @@ mod tests {
     fn requests_sessions_and_other_objects() {
         let p = Policy::default();
         let req = call(
-            PORTAL_NAME,
+            ":1.7",
             &format!("{REQUEST_PREFIX}1_5/t"),
             "org.freedesktop.portal.Request",
             "Close",
-            &[],
+            &(),
         );
-        assert_eq!(check(&p, true, &req), forward());
+        assert_eq!(check(&p, true, PORTAL_NAME, &req), forward());
         let bad = call(
             PORTAL_NAME,
             "/org/freedesktop/portal/documents",
             "org.freedesktop.portal.Documents",
             "Add",
-            &[],
+            &(),
         );
-        assert!(matches!(check(&p, true, &bad), Verdict::Deny(_)));
+        assert!(matches!(verdict(&p, true, &bad), Verdict::Deny(_)));
         let other = call(
             "org.freedesktop.systemd1",
             "/org/freedesktop/systemd1",
-            "x",
+            "org.freedesktop.systemd1.Manager",
             "StartTransientUnit",
-            &[],
+            &(),
         );
-        assert!(matches!(check(&p, true, &other), Verdict::Deny(_)));
+        assert!(matches!(verdict(&p, true, &other), Verdict::Deny(_)));
     }
 
     #[test]
     fn notify_drops_path_hints() {
-        let mut hints = opts();
-        hints.dict_set("image-path", Value::Str("/home/u/.ssh/id".into()));
-        hints.dict_set("urgency", Value::Byte(1));
-        let args = [
-            Value::Str("app".into()),
-            Value::U32(0),
-            Value::Str("".into()),
-            Value::Str("Hi".into()),
-            Value::Str("Body".into()),
-            Value::Array("s".into(), vec![]),
-            hints,
-            Value::I32(-1),
-        ];
+        let hints = Options::from([
+            ("image-path".into(), zbus::Str::from("/home/u/.ssh/id").into()),
+            ("image_path".into(), zbus::Str::from("/home/u/image").into()),
+            ("sound-file".into(), zbus::Str::from("/home/u/sound").into()),
+            ("urgency".into(), 1u8.into()),
+        ]);
         let m = call(
             NOTIFICATIONS_NAME,
             NOTIFICATIONS_PATH,
-            "org.freedesktop.Notifications",
+            NOTIFICATIONS_NAME,
             "Notify",
-            &args,
+            &("app", 0u32, "", "Hi", "Body", Vec::<String>::new(), hints, -1i32),
         );
-        let Verdict::Forward { args: Some(a), .. } = check(&Policy::default(), true, &m) else {
+        let Verdict::Forward { args: Some(args), .. } = verdict(&Policy::default(), true, &m) else {
             panic!("expected forward")
         };
-        assert_eq!(a[6].dict_get("image-path"), None);
-        assert_eq!(a[6].dict_get("urgency"), Some(&Value::Byte(1)));
+        assert_eq!(option(&args, 6, "image-path"), None);
+        assert_eq!(option(&args, 6, "image_path"), None);
+        assert_eq!(option(&args, 6, "sound-file"), None);
+        assert_eq!(option(&args, 6, "urgency"), Some(&Variant::U8(1)));
     }
 
     #[test]
@@ -870,21 +948,74 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_header_and_body_paths() {
-        let mut m = call(
-            PORTAL_NAME,
-            &format!("{SESSION_PREFIX}1_5/s"),
-            "org.freedesktop.portal.ScreenCast",
-            "Start",
-            &[
-                Value::Path(format!("{SESSION_PREFIX}1_5/s")),
-                Value::Str("".into()),
-                opts(),
-            ],
+    fn rewrites_returned_request_path() {
+        let request = call(PORTAL_NAME, PORTAL_PATH, OPEN_URI_IFACE, "OpenURI", &());
+        let reply = || Message::method_return(&request.header());
+        let host = ObjectPath::try_from(format!("{REQUEST_PREFIX}1_9/token")).unwrap();
+        let msg = reply().build(&host).unwrap();
+        let mapped = rewrite_body(&msg, None, "1_9", "1_5").unwrap().unwrap();
+        let out = reply().build(&mapped).unwrap();
+        assert_eq!(
+            out.body().deserialize::<ObjectPath<'_>>().unwrap().as_str(),
+            format!("{REQUEST_PREFIX}1_5/token")
         );
-        rewrite_paths(&mut m, "1_5", "1_9");
-        assert_eq!(m.path.as_deref(), Some(format!("{SESSION_PREFIX}1_9/s").as_str()));
-        assert_eq!(m.args().unwrap()[0], Value::Path(format!("{SESSION_PREFIX}1_9/s")));
+    }
+
+    #[test]
+    fn rewrites_nested_paths_and_keeps_descriptors() {
+        for endian in [zbus::wire::LE, zbus::wire::BE] {
+            let (read, mut write) = UnixStream::pair().unwrap();
+            write.write_all(b"nested fd").unwrap();
+            drop(write);
+            let original = ObjectPath::try_from(format!("{SESSION_PREFIX}1_5/s")).unwrap();
+            let paths = BTreeMap::from([(original.clone(), vec![original.clone()])]);
+            let payload = Variant::new(Variant::new((paths, Fd::from(&read), original.as_str())));
+            let builder = || Message::signal(PORTAL_PATH, "org.freedesktop.portal.Test", "Changed").endian(endian);
+            let msg = builder().build(&payload).unwrap();
+            assert!(rewrite_body(&msg, None, "1_6", "1_9").unwrap().is_none());
+            let mapped = rewrite_body(&msg, None, "1_5", "1_9").unwrap().unwrap();
+            drop(msg);
+            drop(payload);
+            drop(read);
+            let outgoing = builder().build(&mapped).unwrap();
+            outgoing.body().validate().unwrap();
+            let body = outgoing.body();
+            let value: Variant<'_> = body.deserialize().unwrap();
+            let Variant::Variant(inner) = value else {
+                panic!("expected nested variant")
+            };
+            type Paths<'a> = BTreeMap<ObjectPath<'a>, Vec<ObjectPath<'a>>>;
+            let (paths, fd, string): (Paths<'_>, Fd<'_>, zbus::Str<'_>) = (*inner).try_into().unwrap();
+            let mapped = ObjectPath::try_from(format!("{SESSION_PREFIX}1_9/s")).unwrap();
+            assert_eq!(paths, BTreeMap::from([(mapped.clone(), vec![mapped])]));
+            assert_eq!(string.as_str(), original.as_str());
+            let mut text = String::new();
+            UnixStream::from(std::os::fd::OwnedFd::try_from(fd).unwrap())
+                .read_to_string(&mut text)
+                .unwrap();
+            assert_eq!(text, "nested fd");
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_body_even_without_paths() {
+        for endian in [zbus::wire::LE, zbus::wire::BE] {
+            let builder = Message::method_call(PORTAL_PATH, "ReadOne")
+                .interface("org.freedesktop.portal.Settings")
+                .destination(PORTAL_NAME)
+                .endian(endian);
+            let good = builder
+                .clone()
+                .build(&("org.freedesktop.appearance", "color-scheme"))
+                .unwrap();
+            let body = good.body();
+            let mut bytes = body.data().bytes().to_vec();
+            *bytes.last_mut().unwrap() = b'X';
+            // SAFETY: The malformed message is used only to test validation and is never sent.
+            let msg = unsafe { builder.build_raw_body(&bytes, body.signature().clone(), Vec::new()) }.unwrap();
+            assert!(matches!(verdict(&Policy::default(), true, &msg), Verdict::Deny(_)));
+            assert!(rewrite_body(&msg, None, "1_5", "1_9").is_err());
+        }
     }
 
     #[test]
@@ -952,24 +1083,28 @@ mod tests {
     #[test]
     fn only_portal_and_notification_signals_reach_clients() {
         let request = format!("{REQUEST_PREFIX}1_5/t");
-        assert!(signal_forwarded(&request, "org.freedesktop.portal.Request"));
-        assert!(signal_forwarded(PORTAL_PATH, "org.freedesktop.portal.Settings"));
-        assert!(signal_forwarded(PORTAL_PATH, "org.freedesktop.DBus.Properties"));
-        assert!(signal_forwarded(NOTIFICATIONS_PATH, "org.freedesktop.Notifications"));
-        assert!(!signal_forwarded(
-            "/org/freedesktop/secrets",
-            "org.freedesktop.Secret.Prompt"
-        ));
-        assert!(!signal_forwarded(
-            "/org/freedesktop/secrets",
-            "org.freedesktop.DBus.Properties"
-        ));
-        assert!(!signal_forwarded(PORTAL_PATH, "org.freedesktop.Secret.Prompt"));
-        assert!(!signal_forwarded(
-            "/org/freedesktop/portal/desktopX",
-            "org.freedesktop.portal.Settings"
-        ));
-        assert!(!signal_forwarded(PORTAL_PATH, "org.freedesktop.Notifications"));
+        for (path, iface, expected) in [
+            (request.as_str(), "org.freedesktop.portal.Request", Some(PORTAL_NAME)),
+            (PORTAL_PATH, "org.freedesktop.portal.Settings", Some(PORTAL_NAME)),
+            (PORTAL_PATH, "org.freedesktop.DBus.Properties", Some(PORTAL_NAME)),
+            (NOTIFICATIONS_PATH, NOTIFICATIONS_NAME, Some(NOTIFICATIONS_NAME)),
+            (
+                NOTIFICATIONS_PATH,
+                "org.freedesktop.DBus.Properties",
+                Some(NOTIFICATIONS_NAME),
+            ),
+            ("/org/freedesktop/secrets", "org.freedesktop.Secret.Prompt", None),
+            ("/org/freedesktop/secrets", "org.freedesktop.DBus.Properties", None),
+            (PORTAL_PATH, "org.freedesktop.Secret.Prompt", None),
+            (
+                "/org/freedesktop/portal/desktopX",
+                "org.freedesktop.portal.Settings",
+                None,
+            ),
+            (PORTAL_PATH, NOTIFICATIONS_NAME, None),
+        ] {
+            assert_eq!(signal_service(path, iface), expected);
+        }
     }
 
     #[test]
@@ -984,63 +1119,52 @@ mod tests {
 
     #[test]
     fn unidentified_connections_reach_only_portals_needing_no_identity() {
-        let unidentified = |iface: &str, member: &str, args: &[Value]| {
-            check(
-                &Policy {
-                    realtime: true,
-                    ..Policy::default()
-                },
-                false,
-                &call(PORTAL_NAME, PORTAL_PATH, iface, member, args),
-            )
+        let policy = Policy {
+            realtime: true,
+            ..Policy::default()
         };
-        let settings = [
-            Value::Str("org.freedesktop.appearance".into()),
-            Value::Str("color-scheme".into()),
-        ];
+        let unidentified = |iface: &str, member: &str, args: &Structure<'_>| {
+            verdict(&policy, false, &call(PORTAL_NAME, PORTAL_PATH, iface, member, args))
+        };
+        let settings = Structure::from(("org.freedesktop.appearance", "color-scheme"));
         assert_eq!(
             unidentified("org.freedesktop.portal.Settings", "ReadOne", &settings),
             forward()
         );
-        let open = [Value::Str("".into()), Value::Str("https://example.com".into()), opts()];
-        assert_eq!(
-            unidentified("org.freedesktop.portal.OpenURI", "OpenURI", &open),
-            forward()
-        );
-        let fd = [Value::Str("".into()), Value::Fd(0), opts()];
+        let open = Structure::from(("", "https://example.com", Options::new()));
+        assert_eq!(unidentified(OPEN_URI_IFACE, "OpenURI", &open), forward());
+        let file = File::open("/dev/null").unwrap();
+        let fd = Structure::from(("", Fd::from(&file), Options::new()));
         assert!(matches!(
-            unidentified("org.freedesktop.portal.OpenURI", "OpenFile", &fd),
+            unidentified(OPEN_URI_IFACE, "OpenFile", &fd),
             Verdict::Deny(_)
         ));
         assert_eq!(
             unidentified(
                 "org.freedesktop.portal.Inhibit",
                 "Inhibit",
-                &[Value::Str("".into()), Value::U32(8), opts()]
+                &Structure::from(("", 8u32, Options::new())),
             ),
             forward()
         );
-        // To it the file chooser does not exist, properties and all.
+        let empty = |iface, member| verdict(&policy, false, &call(PORTAL_NAME, PORTAL_PATH, iface, member, &()));
         assert!(matches!(
-            unidentified("org.freedesktop.portal.FileChooser", "OpenFile", &[]),
+            empty("org.freedesktop.portal.FileChooser", "OpenFile"),
             Verdict::Missing(_)
         ));
-        let version = [
-            Value::Str("org.freedesktop.portal.FileChooser".into()),
-            Value::Str("version".into()),
-        ];
+        let version = Structure::from(("org.freedesktop.portal.FileChooser", "version"));
         assert!(matches!(
             unidentified("org.freedesktop.DBus.Properties", "Get", &version),
             Verdict::Missing(_)
         ));
         assert_eq!(
-            unidentified("org.freedesktop.DBus.Introspectable", "Introspect", &[]),
+            empty("org.freedesktop.DBus.Introspectable", "Introspect"),
             Verdict::Introspect
         );
         assert!(UNIDENTIFIED_INTROSPECTION.contains("org.freedesktop.portal.Settings"));
         assert!(!UNIDENTIFIED_INTROSPECTION.contains("FileChooser"));
         assert!(matches!(
-            unidentified("org.freedesktop.portal.Notification", "AddNotification", &[]),
+            empty("org.freedesktop.portal.Notification", "AddNotification"),
             Verdict::Missing(_)
         ));
     }

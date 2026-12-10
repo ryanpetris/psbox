@@ -9,14 +9,15 @@
 //! which launch a connection belongs to from the connecting process's
 //! cgroup, however it forked.
 
+use std::collections::HashMap;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use zbus::Variant;
+use zbus::fdo::Error as Fdo;
 
-use crate::dbus::message::Message;
-use crate::dbus::{Conn, Value};
 use crate::portal::{PORTAL_NAME, PORTAL_PATH, REGISTRY_IFACE};
 
 /// What the host portal says about an app id.
@@ -36,71 +37,64 @@ pub const STARTING: Duration = Duration::from_secs(25);
 
 /// Classifies a failed `Register`: `None` for an error that may pass (the
 /// portal still starting), retried while the probe may wait.
-fn classify(error: &str) -> Option<Probe> {
-    if error.contains("App info not found") {
-        Some(Probe::Unknown)
-    } else if error.contains("org.freedesktop.DBus.Error.ServiceUnknown")
-        || error.contains("org.freedesktop.DBus.Error.NameHasNoOwner")
-        || error.contains("org.freedesktop.DBus.Error.UnknownInterface")
-        || error.contains("org.freedesktop.DBus.Error.UnknownMethod")
-    {
-        Some(Probe::NoPortal)
-    } else {
-        None
+fn classify(error: &zbus::Error) -> Option<Probe> {
+    match error {
+        zbus::Error::MethodError(_, Some(detail), _) if detail.contains("App info not found") => Some(Probe::Unknown),
+        zbus::Error::FDO(e)
+            if matches!(
+                **e,
+                Fdo::ServiceUnknown(_) | Fdo::NameHasNoOwner(_) | Fdo::UnknownInterface(_) | Fdo::UnknownMethod(_)
+            ) =>
+        {
+            Some(Probe::NoPortal)
+        }
+        _ => None,
     }
 }
 
 /// Asks the host portal whether it accepts `app_id`, on a connection opened
 /// for the question and closed after it, retrying errors that may pass for
-/// up to `wait`. No answer within `wait` is an error.
+/// up to `wait`. No answer within `wait`, connecting included, is an error.
 pub fn probe(app_id: &str, wait: Duration) -> Result<Probe> {
-    let deadline = Instant::now() + wait;
-    let (tx, rx) = std::sync::mpsc::channel();
-    let id = app_id.to_string();
-    // The attempts run on a thread of their own, so the deadline holds
-    // however the connection stalls. Connecting and each read and write on
-    // the connection time out, and calls stop at the deadline, so the thread
-    // ends soon after it, unless the host bus keeps sending a message a
-    // little at a time.
-    std::thread::Builder::new()
-        .name("portal-probe".into())
-        .spawn(move || {
-            let _ = tx.send(attempts(&id, deadline));
-        })
-        .context("start the portal probe")?;
-    match rx.recv_timeout(wait) {
-        Ok(answer) => answer,
-        Err(_) => Err(anyhow!(
-            "the host portal didn't answer for {app_id} within {:.1} s",
+    let rt = zruntime::SharedRuntime::current().context("start the portal probe")?;
+    let mut error = None;
+    let answer = rt.block_on(rt.timeout(wait, attempts(&rt, app_id, &mut error)));
+    answer.unwrap_or_else(|_| {
+        let error = error.map_or_else(|| "no answer".to_string(), |e| e.to_string());
+        Err(anyhow!(
+            "the host portal didn't answer for {app_id} within {:.1} s: {error}",
             wait.as_secs_f64()
-        )),
-    }
+        ))
+    })
 }
 
-fn attempts(app_id: &str, deadline: Instant) -> Result<Probe> {
-    let register = Message::method_call(
-        PORTAL_NAME,
-        PORTAL_PATH,
-        REGISTRY_IFACE,
-        "Register",
-        &[Value::Str(app_id.into()), Value::Dict("s".into(), "v".into(), vec![])],
-    );
-    let mut error = String::from("no time to ask");
+/// Registers `app_id` until the portal answers, keeping the last error
+/// that may pass in `error`.
+async fn attempts(rt: &zruntime::SharedRuntime, app_id: &str, error: &mut Option<zbus::Error>) -> Result<Probe> {
+    let address = crate::gateway::host_bus_address()?;
+    let options = HashMap::<&str, Variant<'_>>::new();
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(anyhow!("the host portal didn't answer for {app_id}: {error}"));
-        }
-        let address = crate::gateway::host_bus_address()?;
-        let bus = Conn::connect_timeout(&address, left).map_err(|e| anyhow!("connect to the host bus: {e}"))?;
-        error = match bus.call(&register) {
+        let bus = crate::dbus::connect(&address)
+            .await
+            .map_err(|e| anyhow!("connect to the host bus: {e}"))?;
+        let e = match bus
+            .call_method(
+                Some(PORTAL_NAME),
+                PORTAL_PATH,
+                Some(REGISTRY_IFACE),
+                "Register",
+                &(app_id, &options),
+            )
+            .await
+        {
             Ok(_) => return Ok(Probe::Accepted),
-            Err(e) => e.to_string(),
+            Err(e) => e,
         };
-        if let Some(answer) = classify(&error) {
+        if let Some(answer) = classify(&e) {
             return Ok(answer);
         }
-        std::thread::sleep(Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now())));
+        *error = Some(e);
+        rt.sleep(Duration::from_millis(500)).await;
     }
 }
 
@@ -126,17 +120,31 @@ pub fn process_cgroup(pidfd: BorrowedFd<'_>) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    fn error(name: &str, detail: &str) -> zbus::Error {
+        let call = zbus::Message::method_call("/", "Register").build(&()).unwrap();
+        zbus::Message::error(&call.header(), name)
+            .build(&detail)
+            .unwrap()
+            .into()
+    }
+
     #[test]
     fn register_errors() {
         assert_eq!(
-            classify("org.freedesktop.portal.Error.Failed: Could not register app ID: App info not found for 'x'"),
+            classify(&error(
+                "org.freedesktop.portal.Error.Failed",
+                "Could not register app ID: App info not found for 'x'"
+            )),
             Some(Probe::Unknown)
         );
         assert_eq!(
-            classify("org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable"),
+            classify(&error(
+                "org.freedesktop.DBus.Error.ServiceUnknown",
+                "The name is not activatable"
+            )),
             Some(Probe::NoPortal)
         );
-        assert_eq!(classify("org.freedesktop.DBus.Error.NoReply: timeout"), None);
+        assert_eq!(classify(&error("org.freedesktop.DBus.Error.NoReply", "timeout")), None);
     }
 
     #[test]

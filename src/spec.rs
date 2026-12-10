@@ -1887,21 +1887,12 @@ pub fn validate_app_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// A well-known host bus name for `dbus.talk`: dot-separated elements of
-/// letters, digits, `_`, and `-` (none starting with a digit), at least two.
-/// The bus itself and the names the gateway already serves are refused.
+/// A well-known host bus name that neither the bus nor the gateway owns.
 fn validate_talk_name(name: &str) -> Result<()> {
-    let ok = name.len() <= 255
-        && name.split('.').count() >= 2
-        && name.split('.').all(|e| {
-            !e.is_empty()
-                && !e.starts_with(|c: char| c.is_ascii_digit())
-                && e.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-        });
-    if !ok {
+    if zbus::names::WellKnownName::try_from(name).is_err() {
         bail!("invalid bus name {name:?}");
     }
-    if name == crate::dbus::conn::BUS_NAME || crate::portal::GATEWAY_NAMES.contains(&name) {
+    if name == "org.freedesktop.DBus" || crate::portal::GATEWAY_NAMES.contains(&name) {
         bail!("{name} is always handled by psbox and cannot be listed");
     }
     Ok(())
@@ -2030,6 +2021,22 @@ mod tests {
                 talk: Vec::new(),
             })
         );
+    }
+
+    #[test]
+    fn dbus_talk_rejects_invalid_and_reserved_names() {
+        let p = problems(
+            "{ dbus+: { talk: ['single', ':1.42', 'org.2nd', 'org.freedesktop.DBus',
+                               'org.freedesktop.portal.Desktop', 'org.freedesktop.Notifications'] } }",
+        );
+        for i in 0..3 {
+            assert!(has(&p, &format!("dbus.talk[{i}]"), "invalid bus name"), "{p:?}");
+        }
+        for i in 3..6 {
+            assert!(has(&p, &format!("dbus.talk[{i}]"), "always handled by psbox"), "{p:?}");
+        }
+        let s = parse("{ dbus+: { talk: ['org.a-b_c9'] } }").unwrap();
+        assert_eq!(s.dbus.unwrap().talk, ["org.a-b_c9"]);
     }
 
     #[test]

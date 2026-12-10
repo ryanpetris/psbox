@@ -291,12 +291,22 @@ Each `dbus.talk` name gets its own gateway connection to the private bus,
 which owns that name: GDBus proxies call the owner's unique name, which is
 then unambiguous, and the bus accepts a reply only from the connection that
 was called. Calls to it go out through the caller's host connection
-unchanged.
+unchanged. Only signals from the current owners of
+`org.freedesktop.portal.Desktop` and `org.freedesktop.Notifications` on
+portal or notification objects and interfaces (`org.freedesktop.portal.*`,
+`org.freedesktop.Notifications`, and `org.freedesktop.DBus.Properties`) are
+forwarded; signals from other host services are dropped.
 
-Messages are written little-endian. A big-endian message from a client is
-converted to little-endian when it is read; one whose body cannot be
-decoded is skipped (with an error reply to a method call) without ending
-the connection.
+D-Bus connections, framing, and serialization use `zbus` (in the gateway,
+the systemd user-manager client, `psbox open-uri`, and the portal identity
+probe, which uses `zruntime` for probe timeouts and retries); `portal.rs`
+owns the portal policy filter and request/session path rewriting. The
+gateway validates each message body before forwarding: a message with an
+invalid body is skipped without ending the connection (a method call gets
+`InvalidArgs`, and a waiting caller gets `Failed` for an invalid host
+reply). Forwarded messages keep their original byte order (little- or
+big-endian), relaying unchanged bodies raw with cloned file descriptors
+and re-encoding only policy- or path-rewritten bodies.
 
 The host bus, for the gateway and for `mode: 'host'`, is `PSBOX_HOST_BUS`
 when set (used for headless tests), else `DBUS_SESSION_BUS_ADDRESS`, else
@@ -428,7 +438,7 @@ see the host's `/run/systemd/resolve` for name lookups.
 | `supervisor/device.rs` | Device mounts, links, and notifications when the published devices change |
 | `root.rs`, `spawn.rs`, `forker.rs`, `inject.rs` | The sandbox root, spawning, and joining the sandbox's namespaces |
 | `sys/` | Namespaces, the mount API, Landlock, seccomp, cgroups, inotify, file descriptors |
-| `bus.rs`, `gateway.rs`, `connector.rs`, `portal.rs`, `identity.rs`, `dbus/` | The private bus, the gateway and its connector, the portal policy, portal identities, and the D-Bus wire format |
+| `bus.rs`, `gateway.rs`, `gateway/`, `connector.rs`, `portal.rs`, `identity.rs`, `dbus/` | The private bus, the `zbus`-backed gateway and its connector, the portal policy filter, portal identities, and D-Bus Unix address connections |
 | `devices.rs`, `devices/udev.rs` | Device discovery and classification, netlink sockets, and the libudev message format |
 | `systemd.rs` | The systemd user manager and host version lookup |
 | `x11.rs`, `desktop.rs`, `install.rs`, `protocol.rs` | Xwayland, desktop entries, and the client protocol |

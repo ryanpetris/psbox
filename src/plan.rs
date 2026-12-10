@@ -5,7 +5,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -70,16 +69,6 @@ pub fn resolve_network(setting: NetworkSetting, pasta: bool) -> Option<(Network,
     }
 }
 
-/// The socket path of the first `unix:path=` entry in a D-Bus address.
-fn unix_path(address: &str) -> Option<PathBuf> {
-    address
-        .split(';')
-        .filter_map(|entry| entry.strip_prefix("unix:"))
-        .flat_map(|params| params.split(','))
-        .find_map(|kv| kv.strip_prefix("path="))
-        .map(|v| PathBuf::from(std::ffi::OsString::from_vec(crate::dbus::conn::unescape(v))))
-}
-
 impl HostEnv {
     pub fn from_process() -> Result<Self> {
         // SAFETY: getuid/getgid cannot fail.
@@ -97,7 +86,9 @@ impl HostEnv {
             .join("psbox");
         let root = var("PSBOX_ROOT").unwrap_or_else(|| home.join("Sandbox"));
         let user = std::env::var("USER").unwrap_or_else(|_| uid.to_string());
-        let session_bus = crate::gateway::host_bus_address().ok().and_then(|a| unix_path(&a));
+        let session_bus = crate::gateway::host_bus_address()
+            .ok()
+            .and_then(|a| crate::dbus::unix_path(&a));
         Ok(Self {
             uid,
             gid,
@@ -1643,7 +1634,7 @@ mod tests {
         assert!(plan.xwayland.is_none() && !plan.env.contains_key("WAYLAND_DISPLAY"));
 
         let elsewhere = HostEnv {
-            session_bus: unix_path("unix:abstract=/x;unix:guid=1,path=/tmp/test%20bus"),
+            session_bus: crate::dbus::unix_path("unix:abstract=/x;unix:path=/tmp/test%20bus"),
             ..host()
         };
         let host_bus = spec("{ dbus+: { mode: 'host' } }");
@@ -1786,6 +1777,7 @@ mod tests {
     #[test]
     fn network_finds_pasta_after_a_non_utf8_path_entry() {
         use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
         use std::os::unix::fs::symlink;
 
         let dir = std::env::temp_dir().join(format!("psbox-pasta-{}", std::process::id()));

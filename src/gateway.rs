@@ -20,21 +20,29 @@
 //! expects them from. Calls to those names are forwarded unfiltered through
 //! the same per-client host connection; signals from them are not.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::net::Shutdown;
+use std::num::NonZeroU32;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
+use zbus::fdo::ConnectionCredentials;
+use zbus::message::{Flags, Sequence, Type};
+use zbus::{Connection, Message, ObjectPath, OwnedVariant, Structure, Variant, block_on};
 
-use crate::dbus::conn::{BUS_NAME, BUS_PATH, Undecodable};
-use crate::dbus::message::{self, Message};
-use crate::dbus::{Conn, Value};
 use crate::portal::{self, FileRequest, GATEWAY_NAMES, Policy, Verdict};
+use connection::{BUS_NAME, BUS_PATH, Incoming};
 
-const NAME_FLAG_DO_NOT_QUEUE: u32 = 4;
-const PRIMARY_OWNER: u32 = 1;
+mod connection;
+
+const REQUEST: &str = "org.freedesktop.portal.Request";
+const NO_REPLY: &str = "org.freedesktop.DBus.Error.NoReply";
+const FAILED: &str = "org.freedesktop.DBus.Error.Failed";
 
 /// What the gateway needs from the supervisor.
 pub trait Host: Send + Sync {
@@ -62,755 +70,731 @@ enum Via {
 }
 
 struct Pending {
-    caller_serial: u32,
+    caller_serial: NonZeroU32,
     file: Option<FileRequest>,
     via: Via,
-    /// An OpenURI call: the request it returns keeps the host connection
-    /// open after the client leaves (see [`Client::open_requests`]).
     opens: bool,
 }
 
-/// A client's standing with the host portal.
 #[derive(Default)]
 struct PortalState {
-    /// The identity registered, while the client has one.
+    closed: bool,
     app_id: Option<String>,
-    /// The unique name of the portal instance that accepted it.
+    /// The unique name of the portal instance that accepted the registration.
     owner: Option<String>,
-    /// The serial of a `Register` sent again after the portal changed,
-    /// until its reply.
-    registering: Option<u32>,
-    /// While the calls held for that reply are passed on: later calls wait
-    /// behind them, so the portal sees every call in order.
+    registering: Option<NonZeroU32>,
+    /// Calls arriving while held calls are forwarded join the end of the queue.
     draining: bool,
-    /// Portal calls held until that reply.
-    held: Vec<Held>,
+    held: VecDeque<Message>,
 }
 
-/// A portal call waiting for a `Register` reply.
-type Held = (Message, Vec<OwnedFd>, Via);
+#[derive(Default)]
+struct Requests {
+    pending: HashMap<NonZeroU32, Pending>,
+    files: HashMap<String, FileRequest>,
+    /// The host portal cancels these OpenURI requests if its caller leaves.
+    open: HashSet<String>,
+}
 
-/// The private-bus connection that owns one `dbus.talk` name.
 struct Talk {
     name: String,
-    conn: Conn,
+    conn: Connection,
+}
+
+struct ServiceOwner {
+    /// The GetNameOwner reply sets the point from which this owner is known.
+    snapshot: Sequence,
+    unique: Option<String>,
+}
+
+impl ServiceOwner {
+    fn lookup(incoming: &mut Incoming, name: &str) -> Result<Self> {
+        let reply = incoming.call_raw(connection::bus_method("GetNameOwner").build(&name)?)?;
+        let snapshot = reply.recv_position();
+        let unique = if reply.message_type() == Type::Error {
+            match zbus::Error::from(reply) {
+                zbus::Error::FDO(e) if matches!(*e, zbus::fdo::Error::NameHasNoOwner(_)) => None,
+                e => return Err(e.into()),
+            }
+        } else {
+            Some(reply.body().deserialize()?)
+        };
+        Ok(Self { snapshot, unique })
+    }
+
+    fn sent(&self, msg: &Message) -> bool {
+        msg.recv_position() > self.snapshot
+            && msg
+                .header()
+                .sender()
+                .is_some_and(|s| self.unique.as_deref() == Some(s.as_str()))
+    }
 }
 
 struct Client {
-    /// The client's unique name on the private bus.
     name: String,
-    host: Conn,
-    /// Path segments used to translate request and session paths.
+    host: Connection,
+    /// Interrupts host I/O even while a send holds the connection writer lock.
+    socket: UnixStream,
     private_seg: String,
     host_seg: String,
-    pending: Mutex<HashMap<u32, Pending>>,
-    /// File chooser request objects (host paths) awaiting a response.
-    file_requests: Mutex<HashMap<String, FileRequest>>,
-    /// OpenURI request objects (host paths) awaiting a response. The host
-    /// portal cancels a request when its caller disconnects, which would
-    /// close the app chooser it shows when no default app is set, and
-    /// callers such as `gdbus call` exit as soon as they have the request.
-    /// The portal opens the chosen app itself, so the host connection stays
-    /// until these are answered.
-    open_requests: Mutex<HashSet<String>>,
-    /// The client has left the private bus.
-    gone: std::sync::atomic::AtomicBool,
-    /// The host's current owners of the gateway names (well-known name to
-    /// unique name): only their signals reach the client.
-    owners: Mutex<HashMap<String, String>>,
+    requests: Mutex<Requests>,
+    gone: AtomicBool,
+    owners: Mutex<HashMap<&'static str, ServiceOwner>>,
     portal: Mutex<PortalState>,
 }
 
 impl Client {
-    fn is_gone(&self) -> bool {
-        self.gone.load(std::sync::atomic::Ordering::SeqCst)
+    fn close(&self) {
+        let _ = self.socket.shutdown(Shutdown::Both);
     }
 
-    /// Closes the host connection of a client that has left once no
-    /// OpenURI call or request it made is waiting for an answer.
     fn close_if_done(&self) {
-        let pending = self.pending.lock().unwrap();
-        let done = !pending.values().any(|p| p.opens) && self.open_requests.lock().unwrap().is_empty();
-        if self.is_gone() && done {
-            self.host.shutdown();
+        if self.gone.load(Ordering::Acquire) {
+            let r = self.requests.lock().unwrap();
+            if r.open.is_empty() && !r.pending.values().any(|p| p.opens) {
+                self.close();
+            }
         }
     }
 }
 
+#[derive(Default)]
+struct Clients {
+    active: HashMap<String, Arc<Client>>,
+    /// A departure also interrupts authentication and the initial Register.
+    opening: Option<(String, UnixStream)>,
+}
+
 pub struct Gateway {
-    private: Conn,
+    private: Connection,
     talk: Vec<Talk>,
-    /// A second private-bus connection for synchronous queries, so the
-    /// reader loop never has to wait on its own connection.
-    control: Mutex<Conn>,
+    control: Connection,
     host: Arc<dyn Host>,
-    clients: Mutex<HashMap<String, Arc<Client>>>,
-    /// Held while a client's host connection is being set up, so calls
-    /// arriving at once on several gateway connections make only one.
+    clients: Mutex<Clients>,
+    /// Serializes setup for calls arriving on different gateway connections.
     creating: Mutex<()>,
 }
 
 impl Gateway {
-    /// Connects to the private bus at `bus_socket`, takes the gateway names
-    /// and the `talk` names, and starts serving, one thread per connection.
-    /// Each thread ends when the private bus closes its connection.
     pub fn start(bus_socket: &Path, talk: &[String], host: Arc<dyn Host>) -> Result<()> {
-        let private = Conn::connect_path(bus_socket).context("connect to sandbox bus")?;
-        let control = Conn::connect_path(bus_socket).context("connect to sandbox bus")?;
-        for name in GATEWAY_NAMES {
-            own(&private, name)?;
-        }
-        let talk = talk
-            .iter()
-            .map(|name| {
-                let conn = Conn::connect_path(bus_socket).context("connect to sandbox bus")?;
-                own(&conn, name)?;
-                Ok(Talk {
-                    name: name.clone(),
-                    conn,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        private.bus_call(
+        let connect = || Incoming::connect(UnixStream::connect(bus_socket)?).context("connect to sandbox bus");
+        let mut control = connect()?;
+        control.bus_call(
             "AddMatch",
-            &[Value::Str(
-                "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged'".into(),
-            )],
+            "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'",
         )?;
+        let mut private = connect()?;
+        for name in GATEWAY_NAMES {
+            private.own(name)?;
+        }
+        let portal_conn = private.conn.clone();
+        let mut readers = vec![(Via::Portal, private)];
+        let mut names = Vec::new();
+        for (i, name) in talk.iter().enumerate() {
+            let mut incoming = connect()?;
+            incoming.own(name)?;
+            names.push(Talk {
+                name: name.clone(),
+                conn: incoming.conn.clone(),
+            });
+            readers.push((Via::Talk(i), incoming));
+        }
         let gw = Arc::new(Self {
-            private,
-            talk,
-            control: Mutex::new(control),
+            private: portal_conn,
+            talk: names,
+            control: control.conn.clone(),
             host,
-            clients: Mutex::new(HashMap::new()),
+            clients: Mutex::default(),
             creating: Mutex::new(()),
         });
-        for via in std::iter::once(Via::Portal).chain((0..gw.talk.len()).map(Via::Talk)) {
+        for (via, incoming) in readers {
             let gw = gw.clone();
             std::thread::Builder::new()
                 .name("dbus-gateway".into())
-                .spawn(move || gw.serve(via))?;
+                .spawn(move || gw.serve(via, incoming))?;
         }
+        std::thread::Builder::new()
+            .name("dbus-departures".into())
+            .spawn(move || gw.watch_clients(control))?;
         Ok(())
     }
 
-    fn conn(&self, via: Via) -> &Conn {
+    fn conn(&self, via: Via) -> &Connection {
         match via {
             Via::Portal => &self.private,
             Via::Talk(i) => &self.talk[i].conn,
         }
     }
 
-    fn serve(self: Arc<Self>, via: Via) {
-        loop {
-            let (msg, fds) = match self.conn(via).recv() {
-                Ok(m) => m,
+    /// Observes departures even while a private-bus reader is blocked sending
+    /// a call to the host. Closing the private bus also ends retained requests.
+    fn watch_clients(&self, incoming: Incoming) {
+        for msg in incoming.messages() {
+            let Ok(msg) = msg else { break };
+            let Some((name, _, new)) = owner_change(&msg) else {
+                continue;
+            };
+            if !name.starts_with(':') || !new.is_empty() {
+                continue;
+            }
+            let clients = self.clients.lock().unwrap();
+            if let Some((sender, socket)) = &clients.opening
+                && sender == &name
+            {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+            if let Some(c) = clients.active.get(&name) {
+                c.gone.store(true, Ordering::Release);
+                c.close_if_done();
+            }
+        }
+        let clients = self.clients.lock().unwrap();
+        if let Some((_, socket)) = &clients.opening {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        for c in clients.active.values() {
+            c.gone.store(true, Ordering::Release);
+            c.close();
+        }
+    }
+
+    fn serve(self: Arc<Self>, via: Via, incoming: Incoming) {
+        for msg in incoming.messages() {
+            let msg = match msg {
+                Ok(msg) => msg,
                 Err(e) => {
-                    if let Some(u) = Undecodable::of(&e) {
-                        self.host.log(&format!(
-                            "dbus gateway: skipped a message from {}: {}",
-                            u.message.sender.as_deref().unwrap_or("?"),
-                            u.reason
-                        ));
-                        self.reply_error(
-                            via,
-                            &u.message,
-                            "org.freedesktop.DBus.Error.InvalidArgs",
-                            "undecodable message",
-                        );
-                        continue;
-                    }
                     self.host.log(&format!("dbus gateway stopped: {e}"));
                     return;
                 }
             };
-            match msg.kind {
-                message::SIGNAL if msg.is("org.freedesktop.DBus", "NameOwnerChanged") => self.name_changed(&msg),
-                message::METHOD_CALL => {
-                    let mut msg = msg;
-                    let dest = match via {
-                        Via::Portal => portal::service_for(
-                            msg.destination.as_deref().unwrap_or_default(),
-                            self.private.unique_name(),
-                            msg.path.as_deref().unwrap_or_default(),
-                        ),
-                        // Everything this connection receives is for its name.
-                        Via::Talk(i) => Some(self.talk[i].name.as_str()),
-                    };
-                    if let Some(dest) = dest {
-                        msg.destination = Some(dest.into());
-                        if let Err(e) = self.forward_call(msg.clone(), fds, via) {
-                            self.host.log(&format!("dbus gateway: {e:#}"));
-                            self.reply_error(via, &msg, "org.freedesktop.DBus.Error.Failed", &format!("{e:#}"));
-                        }
-                    } else {
-                        self.reply_error(via, &msg, "org.freedesktop.DBus.Error.UnknownObject", "no such object");
-                    }
-                }
-                _ => {}
+            if msg.message_type() != Type::MethodCall {
+                continue;
+            }
+            if let Err(e) = msg.body().validate() {
+                self.host
+                    .log(&format!("dbus gateway: skipped a message with an invalid body: {e}"));
+                self.reply_error(
+                    via,
+                    &msg,
+                    "org.freedesktop.DBus.Error.InvalidArgs",
+                    "undecodable message",
+                );
+                continue;
+            }
+            let h = msg.header();
+            let dest = match via {
+                Via::Portal => portal::service_for(
+                    h.destination().map_or("", |n| n.as_str()),
+                    self.private
+                        .unique_name()
+                        .expect("a bus assigns a unique name")
+                        .as_str(),
+                    h.path().map_or("", |p| p.as_str()),
+                ),
+                Via::Talk(i) => Some(self.talk[i].name.as_str()),
+            };
+            let Some(dest) = dest else {
+                self.reply_error(via, &msg, "org.freedesktop.DBus.Error.UnknownObject", "no such object");
+                continue;
+            };
+            let result = h
+                .sender()
+                .context("call without sender")
+                .and_then(|s| self.client(s.as_str()))
+                .and_then(|client| self.forward(&client, &msg, via, dest, false));
+            if let Err(e) = result {
+                self.host.log(&format!("dbus gateway: {e:#}"));
+                self.reply_error(via, &msg, FAILED, &format!("{e:#}"));
             }
         }
     }
 
-    fn reply_error(&self, via: Via, to: &Message, name: &str, text: &str) {
-        if to.expects_reply() {
-            let _ = self.conn(via).send(&Message::error(to, name, text), &[]);
+    fn reply_error(&self, via: Via, msg: &Message, name: &str, text: &str) {
+        if expects_reply(msg) {
+            let _ = block_on(self.conn(via).reply_error(&msg.header(), name, &text));
         }
     }
 
-    /// Drops the host connection of a client that left the private bus,
-    /// once nothing it started still needs it.
-    fn name_changed(&self, msg: &Message) {
-        let Ok(args) = msg.args() else { return };
-        let (Some(name), Some(new)) = (
-            args.first().and_then(Value::as_str),
-            args.get(2).and_then(Value::as_str),
-        ) else {
-            return;
-        };
-        if name.starts_with(':')
-            && new.is_empty()
-            && let Some(c) = self.clients.lock().unwrap().remove(name)
-        {
-            c.gone.store(true, std::sync::atomic::Ordering::SeqCst);
-            c.close_if_done();
+    fn forward(&self, client: &Client, msg: &Message, via: Via, service: &str, from_held: bool) -> Result<()> {
+        let mut dest = service.to_owned();
+        let mut state = client.portal.lock().unwrap();
+        if state.closed {
+            bail!("the host bus connection closed");
         }
-    }
-
-    fn forward_call(self: &Arc<Self>, msg: Message, fds: Vec<OwnedFd>, via: Via) -> Result<()> {
-        self.forward(msg, fds, via, false).map(|_| ())
-    }
-
-    /// Passes a call on. `from_held` is a held call being passed on in
-    /// order: when the portal has to be registered with again, it is handed
-    /// back rather than held behind later calls.
-    fn forward(self: &Arc<Self>, msg: Message, fds: Vec<OwnedFd>, via: Via, from_held: bool) -> Result<Option<Held>> {
-        let sender = msg.sender.clone().context("call without sender")?;
-        let client = self.client(&sender)?;
-        let to_portal = via == Via::Portal && msg.destination.as_deref() == Some(portal::PORTAL_NAME);
-        let mut destination = msg.destination.clone();
-        if to_portal {
-            let mut state = client.portal.lock().unwrap();
+        if client.gone.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if via == Via::Portal && service == portal::PORTAL_NAME {
             if !from_held && (state.registering.is_some() || state.draining) {
-                state.held.push((msg, fds, via));
-                return Ok(None);
+                state.held.push_back(msg.clone());
+                return Ok(());
             }
-            if let Some(app_id) = state.app_id.clone() {
-                let current = client.owners.lock().unwrap().get(portal::PORTAL_NAME).cloned();
-                match (&state.owner, &current) {
-                    (Some(owner), Some(current)) if owner == current => destination = Some(owner.clone()),
-                    // The portal that accepted the registration is gone:
-                    // register again, which starts a new one, and hold the
-                    // call until it answers.
-                    _ => {
-                        let serial = client.host.send(&register(&app_id), &[])?;
-                        state.registering = Some(serial);
-                        if from_held {
-                            return Ok(Some((msg, fds, via)));
-                        }
-                        state.held.push((msg, fds, via));
-                        return Ok(None);
+            if let Some(app_id) = &state.app_id {
+                if let Some(owner) = &state.owner
+                    && client.owners.lock().unwrap()[service].unique.as_ref() == Some(owner)
+                {
+                    dest.clone_from(owner);
+                } else {
+                    let call = register(app_id)?;
+                    state.registering = Some(call.primary_header().serial_num());
+                    if from_held {
+                        state.held.push_front(msg.clone());
+                        state.draining = false;
+                    } else {
+                        state.held.push_back(msg.clone());
                     }
+                    drop(state);
+                    if let Err(e) = block_on(client.host.send(&call)) {
+                        self.host.log(&format!("dbus gateway: send portal registration: {e}"));
+                        // Closing the connection answers all held calls together.
+                        client.close();
+                    }
+                    return Ok(());
                 }
             }
         }
-        let identified = client.portal.lock().unwrap().app_id.is_some();
-        let verdict = match via {
-            Via::Portal => portal::check(&self.host.policy(), identified, &msg),
-            // The user listed this name: calls to it pass unchanged.
-            Via::Talk(_) => Verdict::Forward { args: None, file: None },
-        };
-        let (args, file) = match verdict {
-            Verdict::Forward { args, file } => (args, file),
-            Verdict::Deny(why) => {
-                self.host.log(&format!(
-                    "dbus denied {}.{} on {} for {sender}: {why}",
-                    msg.interface.as_deref().unwrap_or("?"),
-                    msg.member.as_deref().unwrap_or("?"),
-                    msg.path.as_deref().unwrap_or("?"),
-                ));
-                self.reply_error(via, &msg, "org.freedesktop.DBus.Error.AccessDenied", &why);
-                return Ok(None);
-            }
-            Verdict::Missing(why) => {
-                self.reply_error(via, &msg, "org.freedesktop.DBus.Error.UnknownInterface", &why);
-                return Ok(None);
-            }
-            Verdict::Introspect => {
-                if msg.expects_reply() {
-                    let mut reply = Message::method_return(&msg);
-                    reply.set_body(&[Value::Str(portal::UNIDENTIFIED_INTROSPECTION.into())]);
-                    self.conn(via).send(&reply, &[])?;
+        let identified = state.app_id.is_some();
+        drop(state);
+        let h = msg.header();
+        let path = h.path().context("call without path")?.as_str();
+        let member = h.member().context("call without member")?.as_str();
+        let interface = h.interface().map(|i| i.as_str());
+        let (args, file) = match via {
+            Via::Talk(_) => (None, None),
+            Via::Portal => match portal::check(&self.host.policy(), identified, service, msg) {
+                Verdict::Forward { args, file } => (args, file),
+                Verdict::Deny(why) => {
+                    self.host.log(&format!(
+                        "dbus denied {}.{member} on {path} for {}: {why}",
+                        interface.unwrap_or("?"),
+                        client.name
+                    ));
+                    self.reply_error(via, msg, "org.freedesktop.DBus.Error.AccessDenied", &why);
+                    return Ok(());
                 }
-                return Ok(None);
-            }
+                Verdict::Missing(why) => {
+                    self.reply_error(via, msg, "org.freedesktop.DBus.Error.UnknownInterface", &why);
+                    return Ok(());
+                }
+                Verdict::Introspect => {
+                    if expects_reply(msg) {
+                        block_on(self.private.reply(&h, &portal::UNIDENTIFIED_INTROSPECTION))?;
+                    }
+                    return Ok(());
+                }
+            },
         };
-        let mut out = Message {
-            kind: message::METHOD_CALL,
-            flags: msg.flags,
-            path: msg.path.clone(),
-            interface: msg.interface.clone(),
-            member: msg.member.clone(),
-            destination,
-            signature: msg.signature.clone(),
-            body: msg.body.clone(),
-            ..Default::default()
+        let (rewritten_path, args) = if via == Via::Portal {
+            (
+                portal::swap_sender(path, &client.private_seg, &client.host_seg),
+                portal::rewrite_body(msg, args, &client.private_seg, &client.host_seg)?,
+            )
+        } else {
+            (None, args)
         };
-        if let Some(args) = args {
-            out.set_body(&args);
+        let path = rewritten_path.as_deref().unwrap_or(path);
+        let mut builder = Message::method_call(path, member).destination(dest.as_str());
+        if let Some(i) = interface {
+            builder = builder.interface(i);
         }
-        if via == Via::Portal {
-            portal::rewrite_paths(&mut out, &client.private_seg, &client.host_seg);
-            // A closed request gets no response.
-            if out.is("org.freedesktop.portal.Request", "Close")
-                && let Some(path) = &out.path
-            {
-                client.open_requests.lock().unwrap().remove(path);
-            }
-        }
-        let borrowed: Vec<_> = fds.iter().map(|f| f.as_fd()).collect();
-        let mut pending = client.pending.lock().unwrap();
-        let serial = client.host.send(&out, &borrowed)?;
-        if msg.expects_reply() {
-            pending.insert(
+        let out = connection::relay(builder, msg, args)?;
+        let serial = out.primary_header().serial_num();
+        let expects = expects_reply(msg);
+        // Install reply routing before the send so an immediate reply can
+        // find it, and release the lock so departure can interrupt the send.
+        if expects {
+            client.requests.lock().unwrap().pending.insert(
                 serial,
                 Pending {
-                    caller_serial: msg.serial,
+                    caller_serial: h.primary().serial_num(),
                     file,
                     via,
-                    opens: via == Via::Portal && msg.interface.as_deref() == Some(portal::OPEN_URI_IFACE),
+                    opens: via == Via::Portal && interface == Some(portal::OPEN_URI_IFACE),
                 },
             );
         }
-        Ok(None)
+        if let Err(e) = block_on(client.host.send(&out)) {
+            let removed = client.requests.lock().unwrap().pending.remove(&serial);
+            client.close_if_done();
+            if !expects || removed.is_some() {
+                return Err(e.into());
+            }
+        } else if via == Via::Portal && interface == Some(REQUEST) && member == "Close" {
+            client.requests.lock().unwrap().open.remove(path);
+            client.close_if_done();
+        }
+        Ok(())
     }
 
-    /// The host connection for `sender`, created on first use.
     fn client(self: &Arc<Self>, sender: &str) -> Result<Arc<Client>> {
-        if let Some(c) = self.clients.lock().unwrap().get(sender) {
+        if let Some(c) = self.clients.lock().unwrap().active.get(sender) {
             return Ok(c.clone());
         }
         let _creating = self.creating.lock().unwrap();
-        if let Some(c) = self.clients.lock().unwrap().get(sender) {
+        if let Some(c) = self.clients.lock().unwrap().active.get(sender) {
             return Ok(c.clone());
         }
-        let host = self
-            .host
-            .connect_host()
-            .and_then(|sock| Conn::over(sock, None))
-            .context("connect to host bus")?;
-        // Registered before anything else goes out on the connection, and
-        // waited for: the portal identifies a connection on its first call.
-        let mut portal_state = PortalState::default();
+        let socket = UnixStream::from(self.host.connect_host().context("open host bus socket")?);
+        self.clients.lock().unwrap().opening = Some((sender.into(), socket.try_clone()?));
+        let result = self.connect_client(sender, socket);
+        let mut clients = self.clients.lock().unwrap();
+        clients.opening.take();
+        let (client, incoming) = result?;
+        clients.active.insert(sender.into(), client.clone());
+        drop(clients);
+        let gw = self.clone();
+        let c = client.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("dbus-host".into())
+            .spawn(move || gw.serve_host(&c, incoming))
+        {
+            self.clients.lock().unwrap().active.remove(sender);
+            client.close();
+            return Err(e.into());
+        }
+        Ok(client)
+    }
+
+    fn connect_client(&self, sender: &str, socket: UnixStream) -> Result<(Arc<Client>, Incoming)> {
+        // The departure watcher can interrupt setup from this point. A
+        // departure that preceded setup is already visible on the bus.
+        let on_bus = self
+            .control_call("NameHasOwner", sender)?
+            .body()
+            .deserialize::<bool>()?;
+        if !on_bus {
+            bail!("{sender} has left the sandbox bus");
+        }
+        let mut incoming = Incoming::connect(socket.try_clone()?).context("connect to host bus")?;
+        let mut state = PortalState::default();
         if let Some(app_id) = self.identity(sender) {
-            match host.call(&register(&app_id)) {
+            // The portal identifies this connection on its first call.
+            match incoming.call(register(&app_id)?) {
                 Ok(reply) => {
-                    portal_state.owner = reply.sender.clone();
-                    portal_state.app_id = Some(app_id);
+                    state.owner = reply.header().sender().map(|n| n.as_str().to_owned());
+                    state.app_id = Some(app_id);
                 }
                 Err(e) => self.host.log(&format!(
                     "dbus gateway: registering {app_id} with the host portal failed ({e}); {sender} gets the portals that need no identity"
                 )),
             }
         }
-        // Subscribed before asking, so no change of owner falls in between.
         let mut owners = HashMap::new();
         for name in GATEWAY_NAMES {
-            host.bus_call("AddMatch", &[Value::Str(format!("type='signal',sender='{name}'"))])?;
-            host.bus_call(
-                "AddMatch",
-                &[Value::Str(format!(
-                    "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{name}'"
-                ))],
-            )?;
-            // Not running yet is fine: activation shows as a change of owner.
-            if let Some(owner) = host
-                .bus_call("GetNameOwner", &[Value::Str(name.into())])
-                .ok()
-                .and_then(|r| r.args().ok())
-                .and_then(|a| a.first().and_then(|v| v.as_str().map(str::to_string)))
-            {
-                owners.insert(name.to_string(), owner);
-            }
+            incoming.bus_call("AddMatch", &format!("type='signal',sender='{name}'"))?;
+            incoming.bus_call("AddMatch", &format!(
+                "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{name}'"
+            ))?;
+            // Subscribe before taking the snapshot so an activation or exit
+            // between the two cannot leave the gateway with a stale owner.
+            owners.insert(name, ServiceOwner::lookup(&mut incoming, name)?);
         }
+        let unique = incoming.conn.unique_name().context("host bus did not assign a name")?;
         let client = Arc::new(Client {
             name: sender.into(),
             private_seg: portal::escape_unique(sender),
-            host_seg: portal::escape_unique(host.unique_name()),
-            host,
-            pending: Mutex::new(HashMap::new()),
-            file_requests: Mutex::new(HashMap::new()),
-            open_requests: Mutex::new(HashSet::new()),
-            gone: std::sync::atomic::AtomicBool::new(false),
+            host_seg: portal::escape_unique(unique.as_str()),
+            host: incoming.conn.clone(),
+            socket,
+            requests: Mutex::default(),
+            gone: AtomicBool::new(false),
             owners: Mutex::new(owners),
-            portal: Mutex::new(portal_state),
+            portal: Mutex::new(state),
         });
-        self.clients.lock().unwrap().insert(sender.into(), client.clone());
-        // A call can be read on one gateway connection after the caller's
-        // departure was handled on another. Checked after the insert, a
-        // departure either finds this client in the map or shows here.
-        if !self.on_bus(sender) {
-            self.clients.lock().unwrap().remove(sender);
-            bail!("{sender} has left the sandbox bus");
+        Ok((client, incoming))
+    }
+
+    fn control_call(&self, member: &str, name: &str) -> zbus::Result<Message> {
+        let reply = block_on(
+            self.control
+                .call_method(Some(BUS_NAME), BUS_PATH, Some(BUS_NAME), member, &name),
+        )?;
+        if !reply.header().sender().is_some_and(|s| s.as_str() == BUS_NAME) {
+            return Err(zbus::Error::InvalidReply);
         }
-        let gw = self.clone();
-        let c = client.clone();
-        std::thread::Builder::new()
-            .name("dbus-host".into())
-            .spawn(move || gw.serve_host(&c))?;
-        Ok(client)
+        reply.body().validate()?;
+        Ok(reply)
     }
 
-    /// Whether `name` is still connected to the private bus.
-    fn on_bus(&self, name: &str) -> bool {
-        let control = self.control.lock().unwrap();
-        control
-            .bus_call("NameHasOwner", &[Value::Str(name.into())])
-            .ok()
-            .and_then(|r| r.args().ok())
-            .is_some_and(|a| a.first() == Some(&Value::Bool(true)))
-    }
-
-    /// The portal identity of the client `sender`, through a pidfd for the
-    /// process that opened its connection.
     fn identity(&self, sender: &str) -> Option<String> {
-        let control = self.control.lock().unwrap();
-        let (reply, fds) = control
-            .call_fds(&Message::method_call(
-                BUS_NAME,
-                BUS_PATH,
-                BUS_NAME,
-                "GetConnectionCredentials",
-                &[Value::Str(sender.into())],
-            ))
-            .ok()?;
-        drop(control);
-        let pidfd = fds.into_iter().nth(process_fd(&reply.args().ok()?)?)?;
-        self.host.identity(pidfd)
+        let reply = self.control_call("GetConnectionCredentials", sender).ok()?;
+        let creds: ConnectionCredentials = reply.body().deserialize().ok()?;
+        self.host.identity(creds.into_process_fd()?.into())
     }
 
-    /// Handles the reply to a `Register` sent again after the portal
-    /// changed, then passes on the calls held for it.
-    fn registered(self: &Arc<Self>, client: &Client, reply: &Message) {
+    fn registered(&self, client: &Client, owner: Option<&str>) {
         {
             let mut state = client.portal.lock().unwrap();
             state.registering = None;
             state.draining = true;
-            match reply.kind {
-                message::METHOD_RETURN => state.owner = reply.sender.clone(),
-                _ => {
-                    self.host.log(&format!(
-                        "dbus gateway: registering {} again with the host portal failed; {} gets the portals that need no identity",
-                        state.app_id.as_deref().unwrap_or("?"),
-                        client.name
-                    ));
-                    state.app_id = None;
-                    state.owner = None;
-                }
+            state.owner = owner.map(str::to_owned);
+            if owner.is_none()
+                && let Some(app_id) = state.app_id.take()
+            {
+                self.host.log(&format!(
+                    "dbus gateway: registering {app_id} again with the host portal failed; {} gets the portals that need no identity",
+                    client.name
+                ));
             }
         }
-        // Calls that arrive meanwhile join the held ones, until none are
-        // left; if the portal changes again, the rest wait for the next
-        // reply, in order.
         loop {
-            let batch = {
+            let msg = {
                 let mut state = client.portal.lock().unwrap();
-                let batch = std::mem::take(&mut state.held);
-                if batch.is_empty() {
-                    state.draining = false;
+                if state.registering.is_some() {
                     return;
                 }
-                batch
+                let Some(msg) = state.held.pop_front() else {
+                    state.draining = false;
+                    return;
+                };
+                msg
             };
-            let mut rest = batch.into_iter();
-            while let Some((msg, fds, via)) = rest.next() {
-                match self.forward(msg.clone(), fds, via, true) {
-                    Ok(None) => {}
-                    Ok(Some(call)) => {
-                        let mut state = client.portal.lock().unwrap();
-                        let later = std::mem::take(&mut state.held);
-                        state.held = std::iter::once(call).chain(rest).chain(later).collect();
-                        state.draining = false;
-                        return;
-                    }
-                    Err(e) => {
-                        self.host.log(&format!("dbus gateway: {e:#}"));
-                        self.reply_error(via, &msg, "org.freedesktop.DBus.Error.Failed", &format!("{e:#}"));
-                    }
-                }
+            if let Err(e) = self.forward(client, &msg, Via::Portal, portal::PORTAL_NAME, true) {
+                self.host.log(&format!("dbus gateway: {e:#}"));
+                self.reply_error(Via::Portal, &msg, FAILED, &format!("{e:#}"));
             }
         }
     }
 
-    /// Relays replies and signals from one client's host connection.
-    fn serve_host(self: &Arc<Self>, client: &Client) {
-        loop {
-            let (msg, fds) = match client.host.recv() {
-                Ok(m) => m,
+    fn serve_host(&self, client: &Client, incoming: Incoming) {
+        for msg in incoming.messages() {
+            let msg = match msg {
+                Ok(msg) => msg,
                 Err(e) => {
-                    if let Some(u) = Undecodable::of(&e) {
-                        self.host
-                            .log(&format!("dbus gateway: skipped a host message: {}", u.reason));
-                        // A caller waiting for this reply gets an error instead.
-                        if let Some(serial) = u.message.reply_serial {
-                            let error = Message {
-                                kind: message::ERROR,
-                                error_name: Some("org.freedesktop.DBus.Error.Failed".into()),
-                                reply_serial: Some(serial),
-                                ..Default::default()
-                            };
-                            let _ = self.relay_reply(client, error, Vec::new());
-                        }
-                        continue;
+                    if !client.gone.load(Ordering::Acquire) {
+                        self.host.log(&format!("dbus gateway: host connection stopped: {e}"));
                     }
-                    self.clients.lock().unwrap().remove(&client.name);
-                    // Calls and requests on a closed connection are never
-                    // answered, so callers still waiting are told. Shut down
-                    // first: a call sent before that is pending by the time
-                    // its send returns (both happen under the pending lock),
-                    // and one sent after fails and is answered with an error.
-                    client.host.shutdown();
-                    self.fail_pending(client);
-                    self.end_open_requests(client);
-                    return;
+                    break;
                 }
             };
-            let registering = client.portal.lock().unwrap().registering;
-            let r = match msg.kind {
-                message::METHOD_RETURN | message::ERROR if registering.is_some() && msg.reply_serial == registering => {
-                    self.registered(client, &msg);
-                    Ok(())
+            let h = msg.header();
+            let validation = msg.body().validate();
+            if let Err(e) = &validation {
+                self.host.log(&format!("dbus gateway: skipped a host message: {e}"));
+            }
+            let r = match msg.message_type() {
+                Type::MethodReturn | Type::Error => {
+                    let serial = h.reply_serial().expect("zbus validates reply headers");
+                    if client.portal.lock().unwrap().registering == Some(serial) {
+                        let owner = h
+                            .sender()
+                            .filter(|_| validation.is_ok() && msg.message_type() == Type::MethodReturn);
+                        self.registered(client, owner.map(|n| n.as_str()));
+                        Ok(())
+                    } else {
+                        self.relay_reply(client, serial, &msg, validation.is_ok())
+                    }
                 }
-                message::METHOD_RETURN | message::ERROR => self.relay_reply(client, msg, fds),
-                message::SIGNAL if msg.sender.as_deref() == Some(crate::dbus::conn::BUS_NAME) => {
-                    if msg.is(crate::dbus::conn::BUS_NAME, "NameOwnerChanged")
-                        && let Ok(args) = msg.args()
-                    {
-                        owner_changed(&mut client.owners.lock().unwrap(), &args);
-                        // A portal that has gone never answers its requests.
-                        if args.first().and_then(Value::as_str) == Some(portal::PORTAL_NAME) {
+                _ if validation.is_err() => continue,
+                Type::Signal if h.sender().is_some_and(|n| n.as_str() == BUS_NAME) => {
+                    if let Some((name, old, new)) = owner_change(&msg) {
+                        let mut owners = client.owners.lock().unwrap();
+                        let Some(owner) = owners.get_mut(name.as_str()) else {
+                            continue;
+                        };
+                        if msg.recv_position() <= owner.snapshot {
+                            continue;
+                        }
+                        owner.unique = (!new.is_empty()).then_some(new);
+                        drop(owners);
+                        if name == portal::PORTAL_NAME && !old.is_empty() {
                             self.end_open_requests(client);
+                            client.requests.lock().unwrap().files.clear();
                             client.close_if_done();
                         }
                     }
                     Ok(())
                 }
-                message::SIGNAL => self.relay_signal(client, msg, fds),
-                message::METHOD_CALL => {
-                    if msg.expects_reply() {
-                        let e = Message::error(&msg, "org.freedesktop.DBus.Error.UnknownMethod", "not supported");
-                        let _ = client.host.send(&e, &[]);
+                Type::Signal => self.relay_signal(client, &msg),
+                Type::MethodCall => {
+                    if expects_reply(&msg) {
+                        let _ = block_on(client.host.reply_error(
+                            &h,
+                            "org.freedesktop.DBus.Error.UnknownMethod",
+                            &"not supported",
+                        ));
                     }
                     Ok(())
                 }
-                _ => Ok(()),
             };
             if let Err(e) = r {
                 self.host.log(&format!("dbus gateway: {e:#}"));
             }
         }
+        client.close();
+        self.clients.lock().unwrap().active.remove(&client.name);
+        let pending = std::mem::take(&mut client.requests.lock().unwrap().pending);
+        let held = {
+            let mut state = client.portal.lock().unwrap();
+            state.closed = true;
+            std::mem::take(&mut state.held)
+        };
+        if !client.gone.load(Ordering::Acquire) {
+            for p in pending.into_values() {
+                let _ = self.error_for_call(client, &p, NO_REPLY, "the host bus connection closed");
+            }
+            for msg in held {
+                self.reply_error(Via::Portal, &msg, NO_REPLY, "the host bus connection closed");
+            }
+        }
+        self.end_open_requests(client);
     }
 
-    fn relay_reply(&self, client: &Client, msg: Message, fds: Vec<OwnedFd>) -> Result<()> {
-        let Some(serial) = msg.reply_serial else { return Ok(()) };
-        // Held until an OpenURI request is recorded, so a client leaving
-        // meanwhile never finds neither the reply nor the request.
-        let mut waiting = client.pending.lock().unwrap();
-        let Some(pending) = waiting.remove(&serial) else {
-            return Ok(());
-        };
-        let handle = match msg.kind {
-            message::METHOD_RETURN => msg
-                .args()
-                .ok()
-                .and_then(|a| a.first().and_then(|v| v.as_str().map(str::to_string))),
-            _ => None,
-        };
-        if let (Some(kind), Some(handle)) = (pending.file, &handle) {
-            client.file_requests.lock().unwrap().insert(handle.clone(), kind);
-        }
-        if let (true, Some(handle)) = (pending.opens, handle) {
-            client.open_requests.lock().unwrap().insert(handle);
-        }
-        drop(waiting);
-        if client.is_gone() {
-            client.close_if_done();
-            return Ok(());
-        }
-        let mut out = Message {
-            kind: msg.kind,
-            flags: message::FLAG_NO_REPLY_EXPECTED,
-            error_name: msg.error_name.clone(),
-            reply_serial: Some(pending.caller_serial),
-            destination: Some(client.name.clone()),
-            signature: msg.signature.clone(),
-            body: msg.body.clone(),
-            ..Default::default()
-        };
-        if pending.via == Via::Portal {
-            portal::rewrite_paths(&mut out, &client.host_seg, &client.private_seg);
-        }
-        let borrowed: Vec<_> = fds.iter().map(|f| f.as_fd()).collect();
-        // The bus only accepts the reply from the connection that was called.
-        self.conn(pending.via).send(&out, &borrowed)?;
+    fn error_for_call(&self, client: &Client, p: &Pending, name: &str, text: &str) -> Result<()> {
+        let out = Message::error_for_serial(client.name.as_str(), p.caller_serial, name).build(&text)?;
+        block_on(self.conn(p.via).send(&out))?;
         Ok(())
     }
 
-    /// Answers every call still waiting for a reply from the client's host
-    /// connection with an error.
-    fn fail_pending(&self, client: &Client) {
-        let pending: Vec<Pending> = client.pending.lock().unwrap().drain().map(|(_, p)| p).collect();
-        if client.is_gone() {
+    fn relay_reply(&self, client: &Client, serial: NonZeroU32, msg: &Message, valid: bool) -> Result<()> {
+        let mut r = client.requests.lock().unwrap();
+        let Some(p) = r.pending.remove(&serial) else {
+            return Ok(());
+        };
+        let mut stale_handle = false;
+        if valid
+            && msg.message_type() == Type::MethodReturn
+            && (p.opens || p.file.is_some())
+            && let Ok(handle) = msg.body().deserialize::<ObjectPath<'_>>()
+        {
+            if client.owners.lock().unwrap()[portal::PORTAL_NAME].sent(msg) {
+                if let Some(kind) = p.file {
+                    r.files.insert(handle.as_str().into(), kind);
+                }
+                if p.opens {
+                    r.open.insert(handle.as_str().into());
+                }
+            } else {
+                stale_handle = true;
+            }
+        }
+        drop(r);
+        if client.gone.load(Ordering::Acquire) {
+            client.close_if_done();
+            return Ok(());
+        }
+        if stale_handle {
+            return self.error_for_call(
+                client,
+                &p,
+                FAILED,
+                "the host portal changed before returning the request",
+            );
+        }
+        let result = (|| -> Result<()> {
+            if !valid {
+                bail!("undecodable host reply");
+            }
+            let h = msg.header();
+            let builder = match msg.message_type() {
+                Type::Error => Message::error(&h, h.error_name().context("host error has no name")?),
+                _ => Message::method_return(&h),
+            }
+            .reply_serial(Some(p.caller_serial))
+            .destination(client.name.as_str());
+            let args = if p.via == Via::Portal {
+                portal::rewrite_body(msg, None, &client.host_seg, &client.private_seg)?
+            } else {
+                None
+            };
+            let out = connection::relay(builder, msg, args)?;
+            // The private bus accepts the reply from the connection that was called.
+            block_on(self.conn(p.via).send(&out))?;
+            Ok(())
+        })();
+        if let Err(e) = &result {
+            let _ = self.error_for_call(client, &p, FAILED, &format!("{e:#}"));
+        }
+        result
+    }
+
+    fn end_open_requests(&self, client: &Client) {
+        let ended = std::mem::take(&mut client.requests.lock().unwrap().open);
+        if client.gone.load(Ordering::Acquire) {
             return;
         }
-        for p in pending {
-            let mut error = Message {
-                kind: message::ERROR,
-                flags: message::FLAG_NO_REPLY_EXPECTED,
-                error_name: Some("org.freedesktop.DBus.Error.NoReply".into()),
-                reply_serial: Some(p.caller_serial),
-                destination: Some(client.name.clone()),
-                ..Default::default()
-            };
-            error.set_body(&[Value::Str("the host bus connection closed".into())]);
-            let _ = self.conn(p.via).send(&error, &[]);
-        }
-    }
-
-    /// Ends the client's open OpenURI requests, which will never be
-    /// answered, telling a client still waiting for them.
-    fn end_open_requests(&self, client: &Client) {
-        let ended: Vec<String> = client.open_requests.lock().unwrap().drain().collect();
-        if !client.is_gone() {
-            for path in ended {
-                let _ = self.end_request(client, &path);
+        for path in ended {
+            let path = portal::swap_sender(&path, &client.host_seg, &client.private_seg).unwrap_or(path);
+            let out = Message::signal(path.as_str(), REQUEST, "Response")
+                .destination(client.name.as_str())
+                .build(&(2u32, HashMap::<&str, Variant<'_>>::new()));
+            if let Ok(msg) = out {
+                let _ = block_on(self.private.send(&msg));
             }
         }
     }
 
-    /// Sends the client a `Response` ending the request at the host path
-    /// `path`, with the code for "ended in some other way".
-    fn end_request(&self, client: &Client, path: &str) -> Result<()> {
-        let mut out = Message {
-            kind: message::SIGNAL,
-            flags: message::FLAG_NO_REPLY_EXPECTED,
-            path: Some(path.into()),
-            interface: Some("org.freedesktop.portal.Request".into()),
-            member: Some("Response".into()),
-            destination: Some(client.name.clone()),
-            ..Default::default()
+    fn relay_signal(&self, client: &Client, msg: &Message) -> Result<()> {
+        let h = msg.header();
+        let path = h.path().context("signal without path")?.as_str();
+        let iface = h.interface().context("signal without interface")?.as_str();
+        let member = h.member().context("signal without member")?.as_str();
+        let Some(service) = portal::signal_service(path, iface) else {
+            return Ok(());
         };
-        out.set_body(&[Value::U32(2), Value::Dict("s".into(), "v".into(), Vec::new())]);
-        portal::rewrite_paths(&mut out, &client.host_seg, &client.private_seg);
-        self.private.send(&out, &[])?;
-        Ok(())
-    }
-
-    fn relay_signal(&self, client: &Client, msg: Message, fds: Vec<OwnedFd>) -> Result<()> {
-        // Any host process can send a signal straight to this connection;
-        // only the current owners of the gateway names are passed on.
-        let from_owner = msg
-            .sender
-            .as_deref()
-            .is_some_and(|s| client.owners.lock().unwrap().values().any(|o| o == s));
-        if !from_owner
-            || !portal::signal_forwarded(
-                msg.path.as_deref().unwrap_or_default(),
-                msg.interface.as_deref().unwrap_or_default(),
-            )
-        {
+        if !client.owners.lock().unwrap()[service].sent(msg) {
             return Ok(());
         }
-        let response = msg.is("org.freedesktop.portal.Request", "Response");
-        if response && let Some(path) = msg.path.as_deref() {
-            client.open_requests.lock().unwrap().remove(path);
-        }
-        // A client that has left gets nothing more.
-        if client.is_gone() {
+        let file = if iface == REQUEST && member == "Response" {
+            let mut r = client.requests.lock().unwrap();
+            r.open.remove(path);
+            r.files.remove(path)
+        } else {
+            None
+        };
+        if client.gone.load(Ordering::Acquire) {
             client.close_if_done();
             return Ok(());
         }
-        let mut out = Message {
-            kind: message::SIGNAL,
-            flags: message::FLAG_NO_REPLY_EXPECTED,
-            path: msg.path.clone(),
-            interface: msg.interface.clone(),
-            member: msg.member.clone(),
-            destination: Some(client.name.clone()),
-            signature: msg.signature.clone(),
-            body: msg.body.clone(),
-            ..Default::default()
+        let args = match file {
+            Some(kind) => map_file_results(self.host.as_ref(), msg, kind)?,
+            None => None,
         };
-        if response {
-            let kind = msg
-                .path
-                .as_deref()
-                .and_then(|p| client.file_requests.lock().unwrap().remove(p));
-            if let Some(kind) = kind {
-                out.set_body(&map_file_results(self.host.as_ref(), msg.args()?, kind));
-            }
-        }
-        portal::rewrite_paths(&mut out, &client.host_seg, &client.private_seg);
-        let borrowed: Vec<_> = fds.iter().map(|f| f.as_fd()).collect();
-        self.private.send(&out, &borrowed)?;
+        let args = portal::rewrite_body(msg, args, &client.host_seg, &client.private_seg)?;
+        let rewritten = portal::swap_sender(path, &client.host_seg, &client.private_seg);
+        let builder =
+            Message::signal(rewritten.as_deref().unwrap_or(path), iface, member).destination(client.name.as_str());
+        let out = connection::relay(builder, msg, args)?;
+        block_on(self.private.send(&out))?;
         Ok(())
     }
 }
 
-/// A host portal registration of `app_id`.
-fn register(app_id: &str) -> Message {
-    Message::method_call(
-        portal::PORTAL_NAME,
-        portal::PORTAL_PATH,
-        portal::REGISTRY_IFACE,
-        "Register",
-        &[Value::Str(app_id.into()), Value::Dict("s".into(), "v".into(), vec![])],
-    )
+fn register(app_id: &str) -> zbus::Result<Message> {
+    Message::method_call(portal::PORTAL_PATH, "Register")
+        .interface(portal::REGISTRY_IFACE)
+        .destination(portal::PORTAL_NAME)
+        .build(&(app_id, HashMap::<&str, Variant<'_>>::new()))
 }
 
-/// Applies a `NameOwnerChanged(name, old, new)` to the gateway names'
-/// owners; other names are ignored.
-fn owner_changed(owners: &mut HashMap<String, String>, args: &[Value]) {
-    let (Some(name), Some(new)) = (
-        args.first().and_then(Value::as_str),
-        args.get(2).and_then(Value::as_str),
-    ) else {
-        return;
-    };
-    if !GATEWAY_NAMES.contains(&name) {
-        return;
-    }
-    if new.is_empty() {
-        owners.remove(name);
-    } else {
-        owners.insert(name.into(), new.into());
-    }
+fn expects_reply(msg: &Message) -> bool {
+    msg.message_type() == Type::MethodCall && !msg.primary_header().flags().contains(Flags::NO_REPLY_EXPECTED)
 }
 
-/// Takes `name` on the private bus for `conn`, failing if anything else
-/// owns it.
-fn own(conn: &Conn, name: &str) -> Result<()> {
-    let reply = conn.bus_call(
-        "RequestName",
-        &[Value::Str(name.into()), Value::U32(NAME_FLAG_DO_NOT_QUEUE)],
-    )?;
-    if reply.args().ok().and_then(|a| a.first().and_then(Value::as_u32)) != Some(PRIMARY_OWNER) {
-        bail!("could not own {name} on the sandbox bus");
+fn owner_change(msg: &Message) -> Option<(String, String, String)> {
+    let h = msg.header();
+    if msg.message_type() != Type::Signal
+        || h.sender()?.as_str() != BUS_NAME
+        || h.interface()?.as_str() != BUS_NAME
+        || h.member()?.as_str() != "NameOwnerChanged"
+        || h.path()?.as_str() != BUS_PATH
+    {
+        return None;
     }
-    Ok(())
+    msg.body().deserialize().ok()
 }
 
-/// Replaces host file URIs in a file chooser response with sandbox paths.
-/// URIs that cannot be exposed are dropped.
-fn map_file_results(host: &dyn Host, mut args: Vec<Value>, kind: FileRequest) -> Vec<Value> {
-    if args.first().and_then(Value::as_u32) != Some(0) {
-        return args;
+/// Replaces the file URIs in a successful chooser or screenshot response.
+fn map_file_results(host: &dyn Host, msg: &Message, kind: FileRequest) -> Result<Option<Structure<'static>>> {
+    let (code, mut results): (u32, HashMap<String, OwnedVariant>) = msg.body().deserialize()?;
+    if code != 0 {
+        return Ok(None);
     }
-    let Some(results) = args.get_mut(1) else { return args };
-    let expose = |uri: &str| -> Option<String> {
+    let expose = |uri: &str| {
         let path = portal::uri_to_path(uri)?;
         match host.expose(&path, kind == FileRequest::Save) {
-            Ok(p) => Some(portal::path_to_uri(&p)),
+            Ok(path) => Some(portal::path_to_uri(&path)),
             Err(e) => {
                 host.log(&format!("dbus gateway: expose {}: {e:#}", path.display()));
                 None
@@ -818,25 +802,20 @@ fn map_file_results(host: &dyn Host, mut args: Vec<Value>, kind: FileRequest) ->
         }
     };
     if kind == FileRequest::Screenshot {
-        // A host path the sandbox cannot open is never passed on.
-        let uri = results.dict_get("uri").and_then(Value::as_str).and_then(expose);
-        match uri {
-            Some(uri) => results.dict_set("uri", Value::Str(uri)),
-            None => results.dict_remove("uri"),
+        if let Some(uri) = results.remove("uri")
+            && let Some(mapped) = <&str>::try_from(&uri).ok().and_then(expose)
+        {
+            results.insert("uri".into(), Variant::from(mapped).try_into_owned()?);
         }
-        return args;
+    } else if let Some(uris) = results.remove("uris") {
+        let mapped: Vec<_> = Vec::<String>::try_from(uris)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|uri| expose(uri))
+            .collect();
+        results.insert("uris".into(), Variant::from(mapped).try_into_owned()?);
     }
-    let Some(Value::Array(_, uris)) = results.dict_get("uris").cloned() else {
-        return args;
-    };
-    let mapped = uris
-        .iter()
-        .filter_map(Value::as_str)
-        .filter_map(expose)
-        .map(Value::Str)
-        .collect();
-    results.dict_set("uris", Value::Array("s".into(), mapped));
-    args
+    Ok(Some((code, results).into()))
 }
 
 /// The host bus address: `PSBOX_HOST_BUS`, else the session bus.
@@ -852,30 +831,9 @@ pub fn host_bus_address() -> io::Result<String> {
     Ok(format!("unix:path={rt}/bus"))
 }
 
-/// The index, among the reply's descriptors, of the `ProcessFD` in a
-/// `GetConnectionCredentials` reply.
-fn process_fd(args: &[Value]) -> Option<usize> {
-    match args.first()?.dict_get("ProcessFD")? {
-        Value::Fd(i) => Some(*i as usize),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn finds_the_process_fd_in_credentials() {
-        let creds = |entries: Vec<(Value, Value)>| vec![Value::Dict("s".into(), "v".into(), entries)];
-        let entry = |k: &str, v: Value| (Value::Str(k.into()), Value::Variant(Box::new(v)));
-        let reply = creds(vec![
-            entry("ProcessID", Value::U32(3)),
-            entry("ProcessFD", Value::Fd(1)),
-        ]);
-        assert_eq!(process_fd(&reply), Some(1));
-        assert_eq!(process_fd(&creds(vec![entry("ProcessID", Value::U32(3))])), None);
-    }
 
     struct FakeHost;
 
@@ -891,115 +849,116 @@ mod tests {
         }
         fn expose(&self, host_path: &Path, create: bool) -> Result<PathBuf> {
             if host_path.starts_with("/forbidden") {
-                bail!("nope");
+                bail!("access denied");
             }
-            let tag = if create { "save" } else { "open" };
-            Ok(Path::new("/run/user/1000/doc")
-                .join(tag)
-                .join(host_path.file_name().unwrap()))
+            let dir = if create { "/sandbox/save" } else { "/sandbox/open" };
+            Ok(Path::new(dir).join(host_path.file_name().unwrap()))
         }
         fn log(&self, _: &str) {}
     }
 
-    fn response(code: u32, uris: &[&str]) -> Vec<Value> {
-        let mut results = Value::Dict("s".into(), "v".into(), vec![]);
-        results.dict_set(
-            "uris",
-            Value::Array("s".into(), uris.iter().map(|u| Value::Str((*u).into())).collect()),
-        );
-        results.dict_set("choices", Value::Array("(ss)".into(), vec![]));
-        vec![Value::U32(code), results]
+    fn response(code: u32, key: &str, value: Variant<'_>) -> Message {
+        Message::signal("/request", REQUEST, "Response")
+            .build(&(code, HashMap::from([(key, value), ("other", Variant::from(23u32))])))
+            .unwrap()
     }
 
-    fn uris(args: &[Value]) -> Vec<String> {
-        let Some(Value::Array(_, items)) = args[1].dict_get("uris") else {
-            panic!("no uris")
-        };
-        items.iter().map(|v| v.as_str().unwrap().to_string()).collect()
-    }
-
-    #[test]
-    fn maps_chosen_files_into_the_sandbox() {
-        let out = map_file_results(
-            &FakeHost,
-            response(
-                0,
-                &[
-                    "file:///home/u/My%20Notes.txt",
-                    "file:///forbidden/x",
-                    "https://not-a-file",
-                ],
-            ),
-            FileRequest::Open,
-        );
-        assert_eq!(uris(&out), vec!["file:///run/user/1000/doc/open/My%20Notes.txt"]);
-        assert!(out[1].dict_get("choices").is_some());
-        let saved = map_file_results(&FakeHost, response(0, &["file:///home/u/new.txt"]), FileRequest::Save);
-        assert_eq!(uris(&saved), vec!["file:///run/user/1000/doc/save/new.txt"]);
+    fn mapped(msg: &Message, kind: FileRequest) -> HashMap<String, OwnedVariant> {
+        let args = map_file_results(&FakeHost, msg, kind).unwrap().unwrap();
+        let out = Message::signal("/request", REQUEST, "Response").build(&args).unwrap();
+        let (code, results): (u32, HashMap<String, OwnedVariant>) = out.body().deserialize().unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(u32::try_from(&results["other"]).unwrap(), 23);
+        results
     }
 
     #[test]
-    fn maps_local_file_uris_without_losing_path_bytes() {
-        let out = map_file_results(
-            &FakeHost,
-            response(
-                0,
-                &[
-                    "file://localhost/home/u/a%FF%23%25.txt",
-                    "file://remote/home/u/secret.txt",
-                    "file:///home/u/%2E%2E/secret.txt",
-                    "file:///home/u/a%2Fb",
-                    "file:///home/u/a?query",
-                ],
-            ),
-            FileRequest::Open,
+    fn maps_chosen_files_and_preserves_path_bytes() {
+        let uris = vec![
+            "file:///home/u/My%20Notes.txt",
+            "file://localhost/home/u/a%FF%23%25.txt",
+            "file:///forbidden/x",
+            "https://not-a-file",
+            "file://remote/home/u/secret.txt",
+            "file:///home/u/%2E%2E/secret.txt",
+            "file:///home/u/a%2Fb",
+            "file:///home/u/a?query",
+        ];
+        let msg = response(0, "uris", Variant::from(uris));
+        let mut open = mapped(&msg, FileRequest::Open);
+        assert_eq!(
+            Vec::<String>::try_from(open.remove("uris").unwrap()).unwrap(),
+            [
+                "file:///sandbox/open/My%20Notes.txt",
+                "file:///sandbox/open/a%FF%23%25.txt"
+            ]
         );
-        assert_eq!(uris(&out), vec!["file:///run/user/1000/doc/open/a%FF%23%25.txt"]);
-
-        let saved = map_file_results(
-            &FakeHost,
-            response(0, &["file:/home/u/a%FF%23%25.txt"]),
-            FileRequest::Save,
+        let msg = response(0, "uris", Variant::from(vec!["file:/home/u/a%FF%23%25.txt"]));
+        let mut saved = mapped(&msg, FileRequest::Save);
+        assert_eq!(
+            Vec::<String>::try_from(saved.remove("uris").unwrap()).unwrap(),
+            ["file:///sandbox/save/a%FF%23%25.txt"]
         );
-        assert_eq!(uris(&saved), vec!["file:///run/user/1000/doc/save/a%FF%23%25.txt"]);
     }
 
     #[test]
     fn screenshots_are_exposed_or_withheld() {
-        let shot = |uri: &str| {
-            let mut results = Value::Dict("s".into(), "v".into(), vec![]);
-            results.dict_set("uri", Value::Str(uri.into()));
-            map_file_results(&FakeHost, vec![Value::U32(0), results], FileRequest::Screenshot)
-        };
+        let shot = |uri: &str| mapped(&response(0, "uri", Variant::from(uri)), FileRequest::Screenshot);
         assert_eq!(
-            shot("file:///home/u/Pictures/shot.png")[1].dict_get("uri"),
-            Some(&Value::Str("file:///run/user/1000/doc/open/shot.png".into()))
+            <&str>::try_from(&shot("file:///home/u/Pictures/shot.png")["uri"]).unwrap(),
+            "file:///sandbox/open/shot.png"
         );
-        assert_eq!(shot("file:///forbidden/shot.png")[1].dict_get("uri"), None);
-        assert_eq!(shot("file:///home/u/shot.png#fragment")[1].dict_get("uri"), None);
-    }
-
-    #[test]
-    fn tracks_the_owners_of_the_gateway_names() {
-        let mut owners = HashMap::new();
-        let change = |name: &str, new: &str| {
-            vec![
-                Value::Str(name.into()),
-                Value::Str(String::new()),
-                Value::Str(new.into()),
-            ]
-        };
-        owner_changed(&mut owners, &change(portal::PORTAL_NAME, ":1.40"));
-        owner_changed(&mut owners, &change("org.example.Other", ":1.41"));
-        assert_eq!(owners.len(), 1);
-        assert_eq!(owners[portal::PORTAL_NAME], ":1.40");
-        owner_changed(&mut owners, &change(portal::PORTAL_NAME, ""));
-        assert!(owners.is_empty());
+        assert!(!shot("file:///forbidden/shot.png").contains_key("uri"));
+        assert!(!shot("file:///home/u/shot.png#fragment").contains_key("uri"));
     }
 
     #[test]
     fn leaves_cancelled_responses_alone() {
-        let args = response(1, &["file:///home/u/a"]);
-        assert_eq!(map_file_results(&FakeHost, args.clone(), FileRequest::Open), args);
+        let msg = response(1, "uris", Variant::from(vec!["file:///home/u/a"]));
+        assert!(map_file_results(&FakeHost, &msg, FileRequest::Open).unwrap().is_none());
+    }
+
+    #[test]
+    fn relays_big_endian_arguments_flags_and_descriptors() {
+        use std::io::{Read, Write};
+        use zbus::wire::Endian;
+
+        let (read, mut write) = UnixStream::pair().unwrap();
+        let flags = Flags::NO_REPLY_EXPECTED | Flags::NO_AUTO_START | Flags::ALLOW_INTERACTIVE_AUTH;
+        let call = Message::method_call("/test", "Read")
+            .endian(Endian::Big)
+            .with_flags(flags)
+            .build(&(0xaabb_ccddu32, zbus::Fd::from(&read)))
+            .unwrap();
+        let out = connection::relay(Message::method_call("/test", "Read"), &call, None).unwrap();
+        assert_ne!(out.primary_header().serial_num(), call.primary_header().serial_num());
+        assert_eq!(out.primary_header().flags(), flags);
+        assert_eq!(out.primary_header().endian_sig(), zbus::message::EndianSig::Big);
+        assert_eq!(out.body().data().bytes(), call.body().data().bytes());
+        let (n, fd): (u32, zbus::OwnedFd) = out.body().deserialize().unwrap();
+        drop((call, out, read));
+        write.write_all(b"ok").unwrap();
+        let mut bytes = [0; 2];
+        UnixStream::from(OwnedFd::from(fd)).read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"ok");
+        assert_eq!(n, 0xaabb_ccdd);
+    }
+
+    #[test]
+    fn only_the_bus_reports_owner_changes() {
+        let change = |sender: &str| {
+            Message::signal(BUS_PATH, BUS_NAME, "NameOwnerChanged")
+                .sender(sender)
+                .build(&(portal::PORTAL_NAME, ":1.40", ":1.41"))
+                .unwrap()
+        };
+        assert_eq!(
+            owner_change(&change(BUS_NAME)),
+            Some((portal::PORTAL_NAME.into(), ":1.40".into(), ":1.41".into()))
+        );
+        assert_eq!(owner_change(&change(":1.99")), None);
     }
 }
+
+#[cfg(test)]
+mod integration;

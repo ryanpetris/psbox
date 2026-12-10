@@ -940,61 +940,96 @@ pub fn check() -> Result<i32> {
 /// host portal cancels a request whose caller disconnects, which would close
 /// the app chooser it shows when no default app is set.
 pub fn open_uri(uri: &str) -> Result<i32> {
-    use crate::dbus::message::Message;
-    use crate::dbus::{Conn, Value};
+    use std::collections::HashMap;
+
+    use zbus::export::ordered_stream::{OrderedStreamExt, join};
+    use zbus::message::Type;
+    use zbus::{MatchRule, MessageStream, OwnedObjectPath, Variant};
+
     use crate::portal::{OPEN_URI_IFACE, PORTAL_NAME, PORTAL_PATH};
+
+    const BUS: &str = "org.freedesktop.DBus";
+    const REQUEST: &str = "org.freedesktop.portal.Request";
 
     let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")
         .map_err(|_| anyhow::anyhow!("can't open {uri}: there is no session bus"))?;
-    let bus = Conn::connect(&address).map_err(|e| anyhow::anyhow!("can't open {uri}: session bus: {e}"))?;
-    let mut options = Value::Dict("s".into(), "v".into(), Vec::new());
+    let mut options = HashMap::<&str, Variant<'_>>::new();
     if let Ok(token) = std::env::var("XDG_ACTIVATION_TOKEN")
         && !token.is_empty()
     {
-        options.dict_set("activation_token", Value::Str(token));
+        options.insert("activation_token", Variant::from(token));
     }
-    let failed = |e: std::io::Error| anyhow::anyhow!("can't open {uri}: {e}");
-    // Subscribed before calling, so neither the response nor the portal
-    // leaving can fall in between.
-    for rule in [
-        format!("type='signal',sender='{PORTAL_NAME}',interface='org.freedesktop.portal.Request',member='Response'"),
-        format!("type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{PORTAL_NAME}'"),
-    ] {
-        bus.bus_call("AddMatch", &[Value::Str(rule)]).map_err(failed)?;
-    }
-    let call = Message::method_call(
-        PORTAL_NAME,
-        PORTAL_PATH,
-        OPEN_URI_IFACE,
-        "OpenURI",
-        &[Value::Str(String::new()), Value::Str(uri.into()), options],
-    );
-    let reply = bus.call(&call).map_err(failed)?;
-    let handle = reply
-        .args()
-        .ok()
-        .and_then(|a| a.first().and_then(|v| v.as_str().map(str::to_string)))
-        .ok_or_else(|| anyhow::anyhow!("can't open {uri}: the portal returned no request"))?;
-    loop {
-        let (msg, _) = bus.recv().map_err(failed)?;
-        if msg.is("org.freedesktop.portal.Request", "Response") && msg.path.as_deref() == Some(handle.as_str()) {
-            return match msg.args().ok().and_then(|a| a.first().and_then(Value::as_u32)) {
-                Some(0) => Ok(0),
-                Some(1) => bail!("{uri} was not opened: cancelled"),
-                _ => bail!("{uri} was not opened"),
-            };
+    let failed = |e: zbus::Error| anyhow::anyhow!("can't open {uri}: {e}");
+    zbus::block_on(async {
+        let bus = crate::dbus::connect(&address)
+            .await
+            .map_err(|e| anyhow::anyhow!("can't open {uri}: session bus: {e}"))?;
+        // Subscribed before calling, so neither the response nor the portal
+        // leaving can fall in between.
+        let responses = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender(PORTAL_NAME)
+            .interface(REQUEST)
+            .member("Response")
+            .build()
+            .map_err(failed)?;
+        let owners = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender(BUS)
+            .interface(BUS)
+            .member("NameOwnerChanged")
+            .add_arg(PORTAL_NAME)
+            .build()
+            .map_err(failed)?;
+        let mut signals = join(
+            MessageStream::for_match_rule(responses, &bus, None)
+                .await
+                .map_err(failed)?,
+            MessageStream::for_match_rule(owners, &bus, None)
+                .await
+                .map_err(failed)?,
+        );
+        let reply = bus
+            .call_method(
+                Some(PORTAL_NAME),
+                PORTAL_PATH,
+                Some(OPEN_URI_IFACE),
+                "OpenURI",
+                &("", uri, options),
+            )
+            .await
+            .map_err(failed)?;
+        // The response comes from the portal that answered the call.
+        let owner = reply.header().sender().map(|s| s.to_string());
+        let handle: OwnedObjectPath = reply
+            .body()
+            .deserialize()
+            .map_err(|_| anyhow::anyhow!("can't open {uri}: the portal returned no request"))?;
+        while let Some(msg) = signals.next().await {
+            let msg = msg.map_err(failed)?;
+            let header = msg.header();
+            let sender = header.sender().map(|s| s.as_str());
+            let body = msg.body();
+            if sender == owner.as_deref()
+                && header.member().is_some_and(|m| m.as_str() == "Response")
+                && header.path().is_some_and(|p| p.as_str() == handle.as_str())
+            {
+                return match body.deserialize::<(u32, HashMap<&str, Variant<'_>>)>() {
+                    Ok((0, _)) => Ok(0),
+                    Ok((1, _)) => bail!("{uri} was not opened: cancelled"),
+                    _ => bail!("{uri} was not opened"),
+                };
+            }
+            // A portal being activated shows up here too, with no old owner.
+            if sender == Some(BUS)
+                && let Ok((_, old, _)) = body.deserialize::<(&str, &str, &str)>()
+                && Some(old) == owner.as_deref()
+            {
+                bail!("can't open {uri}: the portal went away");
+            }
         }
-        // A portal being activated shows up here too, with a new owner.
-        let gone = msg.is(crate::dbus::conn::BUS_NAME, "NameOwnerChanged")
-            && msg
-                .args()
-                .ok()
-                .and_then(|a| a.get(2).and_then(|v| v.as_str().map(str::is_empty)))
-                == Some(true);
-        if gone {
-            bail!("can't open {uri}: the portal went away");
-        }
-    }
+        bail!("can't open {uri}: the session bus closed the connection")
+    })
 }
 
 /// Prints the script that registers psbox's completions with `shell`.

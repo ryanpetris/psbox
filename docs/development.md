@@ -47,6 +47,26 @@ test traffic off the host.
 This test covers device publication and monitor delivery. Physical input
 and RetroArch controller discovery require a real controller and application.
 
+## Gateway integration test
+
+Run the ignored two-private-bus gateway test with:
+
+```sh
+cargo test gateway::integration::two_private_buses -- --ignored --exact
+```
+
+It needs `dbus-daemon` with `ProcessFD` support, `python3`, `dbus-python`,
+and PyGObject (`gi.repository.GLib`).
+
+The test starts two disposable `dbus-daemon` session buses (`host` and
+`private`) under `/tmp` and attaches the gateway between them with a
+`dbus.talk` name. It checks per-client host connections and portal identity
+registration, bidirectional file-descriptor passing on `dbus.talk`,
+`FileChooser` request/response path and URI rewriting, portal owner
+replacement with queued `OpenURI` calls, host connection retention for open
+`OpenURI` requests after client departure, and `NoReply` errors when the
+host bus disconnects.
+
 ## Fuzzing
 
 `fuzz/` is a separate crate (its own workspace) with libFuzzer targets for
@@ -56,7 +76,7 @@ the parsers that read input psbox does not control:
 | --- | --- |
 | `config` | An evaluated sandbox config (its JSON), validated, and the plan built from it |
 | `protocol` | A request or response on a supervisor socket |
-| `dbus_message` | A D-Bus message from a sandbox client: parsed, its arguments decoded, checked against the portal policy, and encoded again |
+| `dbus_message` | A D-Bus message parsed by `zbus`, checked by psbox's portal policy filter (for identified and unidentified callers) and rewritten for request/session paths |
 | `desktop_entry` | A host desktop entry, rewritten as `install` does |
 | `wayland_message` | A Wayland request from xwayland-satellite, parsed as `psbox decorations` does and written back |
 | `udev` | A processed udev notification or a device record from the host udev database |
@@ -136,7 +156,7 @@ Verified beyond the unit tests on Linux 7.2 with GNOME, unless an entry notes an
 | Static builds for amd64 and arm64 (arm64 run under qemu) | Work |
 | Overlay refresh after an update task: a running instance sees the new version on a fresh overlay, while a process whose working directory is in the old overlay keeps the old files | Works |
 | `profiles/` created, removed, and created again while a sandbox runs | Reloads each time |
-| Gateway against two private `dbus-daemon`s: a `dbus.talk` name called by name and by its unique name, an unlisted name unreachable, a big-endian call served and the gateway still serving afterwards | Works |
+| Gateway against two private `dbus-daemon`s: a `dbus.talk` name called by name and by its unique name, an unlisted name unreachable, a big-endian call served and the gateway still serving afterwards | Works; `gateway::integration::two_private_buses` passes, and live sandboxes (native and static `x86_64` binaries) register two app ids on separate host connections, pass an fd, and read a file-chooser mount through the connector against a disposable test portal |
 | `dbus.talk` on the session bus: a host name called by name and by its unique name, alongside the portal; an unlisted name never reaches the host | Works |
 | Realtime with `audio`: `MakeThreadRealtimeWithPID` and `MakeThreadHighPriorityWithPID` on sandbox processes; an id not in the sandbox refused by the host portal | Works (`SCHED_RR` and nice -10 on the host) |
 | The connector from inside the sandbox: ptrace, `pidfd_getfd`, and its `fd`, `maps`, `root`, and `environ` entries | Refused |
