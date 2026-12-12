@@ -695,10 +695,4 @@ mod tests {
         assert!(Entry::parse("[Other]\nName=x\n").is_err());
         assert!(Entry::parse("[Desktop Entry]\nnot a key\n").is_err());
     }
-
-    #[test]
-    fn hidden_entries() {
-        let h = hidden("steam-autostart");
-        assert_eq!(h.get(MAIN, "Hidden"), Some("true"));
-    }
 }

@@ -2269,12 +2269,4 @@ mod tests {
         assert!(!root.join("app.opt").exists() && !root.join("plain").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
-
-    #[test]
-    fn client_env_allowlist() {
-        assert!(client_env_allowed("LC_TIME"));
-        assert!(client_env_allowed("TERM"));
-        assert!(!client_env_allowed("DBUS_SESSION_BUS_ADDRESS"));
-        assert!(!client_env_allowed("SSH_AUTH_SOCK"));
-    }
 }

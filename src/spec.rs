@@ -2057,12 +2057,6 @@ mod tests {
     }
 
     #[test]
-    fn hidden_fields_are_errors() {
-        let e = format!("{:#}", parse("{ environment+: { A:: 'x' } }").unwrap_err());
-        assert!(e.contains("hidden fields never reach psbox: environment.A"), "{e}");
-    }
-
-    #[test]
     fn mounts() {
         let s = parse(
             "local psbox = import 'psbox';

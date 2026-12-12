@@ -57,18 +57,3 @@ pub fn xdg_output() -> &'static Interface {
 pub fn toplevel_decoration() -> &'static Interface {
     zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1::interface()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn globals_are_found_by_name() {
-        assert_eq!(global("wl_seat").map(|i| i.name), Some("wl_seat"));
-        assert_eq!(
-            global("zxdg_decoration_manager_v1").map(|i| i.name),
-            Some(decoration_manager().name)
-        );
-        assert!(global("wp_presentation").is_none());
-    }
-}

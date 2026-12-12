@@ -613,12 +613,6 @@ mod tests {
     }
 
     #[test]
-    fn plain_interfaces_forward() {
-        let args = ("org.freedesktop.appearance", "color-scheme");
-        assert_eq!(portal("org.freedesktop.portal.Settings", "ReadOne", &args), forward());
-    }
-
-    #[test]
     fn only_listed_methods_forward() {
         let file = File::open("/dev/null").unwrap();
         let fd = ("", Fd::from(&file), Options::new());

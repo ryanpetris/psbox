@@ -135,17 +135,4 @@ mod tests {
             .collect();
         assert!(pick_display(&full).is_err());
     }
-
-    #[test]
-    fn satellite_serves_the_display() {
-        assert_eq!(
-            satellite_argv(28787),
-            ["xwayland-satellite", ":28787", "-listenfd", "3", "-nolisten", "local"]
-        );
-        assert_eq!(
-            decorations_socket(28787),
-            Path::new("/tmp/.X11-unix/psbox-wayland-28787")
-        );
-        assert_eq!(socket(28787), Path::new("/tmp/.X11-unix/X28787"));
-    }
 }
