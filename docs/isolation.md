@@ -86,9 +86,13 @@ before it is published.
 
 With private networking, the supervisor sends a udev add in the sandbox's
 network namespace after it mounts the node and creates its links. It sends
-remove after it unlinks the names and detaches the mount. Apps can listen
-with libudev 252 or newer when `/run/udev/control` is visible. They lack
-the network capability needed to send those multicast messages themselves.
+remove after it unlinks the names and detaches the mount. For a sound card
+whose matching control node is already published, the supervisor also sends
+a card initialization event with the card's public udev properties and
+grants no new device access. Apps can listen with libudev 252 or newer when
+`/run/udev/control` is visible. They lack the network capability needed to
+send those multicast messages themselves.
+
 With host networking, psbox still updates `/dev` and sends no publication
 events. A host udev event reflects host state and can arrive before the
 sandbox node is ready.

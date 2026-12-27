@@ -204,15 +204,21 @@ devices` lists the devices the classes match; `psbox devices --all` lists
 every device with the IDs `usb` needs.
 
 In a private network namespace, psbox sends a udev notification after it
-publishes or removes a device. On the host network, an app can receive a
-host notification before psbox has published the node. Libudev from
-systemd 251 or older can also ignore psbox notifications. When a device
-class other than `audio` is enabled, `run`, `sandbox`, `task`, and
-`psbox check <sandbox>` warn about host networking or an old systemd
-version detected by `/usr/bin/systemctl --version`. An app that bundles an
-older libudev can miss events even on a newer host. `run`, `sandbox`, and
-`task` also warn when the running sandbox's event sender couldn't be set
-up or `/run/udev/control` isn't visible in it.
+publishes or removes a device. For a sound card whose matching
+`/dev/snd/controlCN` is already published, psbox also sends a change
+notification when udev signals `SOUND_INITIALIZED=1` on `sound/cardN`.
+This lets ALSA apps discover the card once udev finishes processing its
+nodes. The notification grants no device access.
+
+On the host network, an app can receive a host notification before psbox
+has published the node. Libudev from systemd 251 or older can also ignore
+psbox notifications. When a device class other than `audio` is enabled,
+`run`, `sandbox`, `task`, and `psbox check <sandbox>` warn about host
+networking or an old systemd version detected by
+`/usr/bin/systemctl --version`. An app that bundles an older libudev can
+miss events even on a newer host. `run`, `sandbox`, and `task` also warn
+when the running sandbox's event sender couldn't be set up or
+`/run/udev/control` isn't visible in it.
 
 The `gamepad` exclusions exist because udev marks some keyboard interfaces
 as joysticks (such as a keyboard's "System Control" interface) and grants

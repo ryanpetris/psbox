@@ -98,6 +98,7 @@ trait DeviceIo {
     fn unlink(&mut self, name: &str, target: &str) -> io::Result<()>;
     fn detach(&mut self, hidden: &str) -> Result<()>;
     fn send(&mut self, device: &devices::Device, action: &str) -> io::Result<()>;
+    fn send_card(&mut self, path: &str) -> io::Result<()>;
     fn report(&mut self, message: &str);
 }
 
@@ -189,7 +190,11 @@ impl DeviceIo for HostDevices<'_> {
     }
 
     fn send(&mut self, device: &devices::Device, action: &str) -> io::Result<()> {
-        self.events.send(device, action)
+        self.events.notify(|sender, seq| sender.send(device, action, seq))
+    }
+
+    fn send_card(&mut self, path: &str) -> io::Result<()> {
+        self.events.notify(|sender, seq| sender.send_card(self.host, path, seq))
     }
 
     fn report(&mut self, message: &str) {
@@ -207,13 +212,13 @@ impl DeviceEvents {
         Self { sender, seq: 0 }
     }
 
-    fn send(&mut self, dev: &devices::Device, action: &str) -> io::Result<()> {
+    fn notify(&mut self, send: impl FnOnce(&devices::Sender, u64) -> io::Result<()>) -> io::Result<()> {
         if let Some(sender) = &self.sender {
             self.seq = self
                 .seq
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("udev sequence exhausted"))?;
-            sender.send(dev, action, self.seq)?;
+            send(sender, self.seq)?;
         }
         Ok(())
     }
@@ -228,8 +233,44 @@ struct Reconcile<'a> {
 impl Reconcile<'_> {
     fn update(&mut self, event: Option<devices::Event>) {
         match event {
-            Some(event) => self.check(event.key, !event.failed),
+            Some(devices::Event::Node { key, failed }) => self.check(key, !failed),
+            Some(devices::Event::SoundCard(path)) => self.sound_card(&path),
             None => self.scan(),
+        }
+    }
+
+    fn sound_card(&mut self, path: &str) {
+        let Some((_, number)) = path.rsplit_once("/sound/card") else {
+            return;
+        };
+        let control = format!("snd/controlC{number}");
+        let control_path = format!("{path}/controlC{number}");
+        let Some((&key, _)) = self.state.published.iter().find(|(_, p)| {
+            let dev = &p.snapshot.device;
+            p.exposed
+                && !p.cleaning_up
+                && dev.subsystem == "sound"
+                && dev.devpath == control_path
+                && dev.devname == control
+                && p.names.contains(&control)
+        }) else {
+            return;
+        };
+
+        // A queued card event can outlive the control node it describes.
+        let Some(current) = self.snapshot(key) else {
+            return;
+        };
+        if current.same_node(&self.state.published[&key].snapshot)
+            && current.device.devpath == control_path
+            && !current.device.processing()
+            && self
+                .policy
+                .iter()
+                .any(|&class| devices::matches(&current.device, class))
+            && let Err(e) = self.io.send_card(path)
+        {
+            self.io.report(&format!("notify change {path}: {e}"));
         }
     }
 
@@ -503,6 +544,10 @@ impl Supervisor {
         let mut state = self.reconciling.lock().unwrap();
         let plan = self.plan();
         let mut events = self.device_events.lock().unwrap();
+        let card_change = matches!(event, Some(devices::Event::SoundCard(_)));
+        if card_change && events.sender.is_none() {
+            return;
+        }
         let mut io = HostDevices {
             host,
             dev_rw: self.dev_rw.as_fd(),
@@ -516,7 +561,9 @@ impl Supervisor {
             policy: &plan.node_classes,
         };
         reconcile.update(event);
-        self.state.lock().unwrap().devices = state.status();
+        if !card_change {
+            self.state.lock().unwrap().devices = state.status();
+        }
     }
 
     pub(super) fn watch_devices(&self, watcher: devices::Watcher) {
@@ -763,6 +810,11 @@ mod tests {
             }
         }
 
+        fn send_card(&mut self, path: &str) -> io::Result<()> {
+            self.operations.push(format!("change {path}"));
+            Ok(())
+        }
+
         fn report(&mut self, message: &str) {
             self.reports.push(message.into());
         }
@@ -774,6 +826,13 @@ mod tests {
                 state: &mut self.state,
                 io: &mut self.io,
                 policy: &[DeviceClass::Gamepad],
+            }
+        }
+
+        fn alsa(&mut self) -> Reconcile<'_> {
+            Reconcile {
+                policy: &[DeviceClass::Alsa],
+                ..self.reconcile()
             }
         }
 
@@ -802,6 +861,48 @@ mod tests {
                 assert_eq!(p.aliases().any(|alias| alias == LINK), owner == key);
             }
         }
+    }
+
+    #[test]
+    fn card_changes_require_the_same_live_published_control() {
+        let card = "/devices/virtual/sound/card2";
+        let change = || Some(devices::Event::SoundCard(card.into()));
+        let mut control = snapshot();
+        control.device.subsystem = "sound".into();
+        control.device.devname = "snd/controlC2".into();
+        control.device.devpath = format!("{card}/controlC2");
+        control.device.links.clear();
+        control.device.gamepad = false;
+        let mut t = Test::default();
+        t.io.host.insert(KEY, control);
+        let mut r = t.alsa();
+        r.update(change());
+        assert!(r.state.published.is_empty());
+        r.scan();
+        r.update(Some(devices::Event::SoundCard("/devices/other/sound/card2".into())));
+        r.update(Some(devices::Event::SoundCard("/devices/virtual/sound/card20".into())));
+        r.update(change());
+        assert_eq!(
+            t.io.operations,
+            [
+                "attach 9",
+                "link snd/controlC2",
+                "add",
+                "change /devices/virtual/sound/card2"
+            ]
+        );
+
+        t.io.operations.clear();
+        t.reconcile().update(change());
+        let mut current = t.io.host.remove(&KEY).unwrap();
+        t.alsa().update(change());
+        current.node.inode += 1;
+        t.io.host.insert(KEY, current);
+        t.alsa().update(change());
+        t.io.host.get_mut(&KEY).unwrap().node.inode -= 1;
+        t.state.published.get_mut(&KEY).unwrap().cleaning_up = true;
+        t.alsa().update(change());
+        assert!(t.io.operations.is_empty());
     }
 
     #[test]

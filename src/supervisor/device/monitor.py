@@ -71,6 +71,7 @@ os.rename("/run/udev/control", "/run/udev/masked")
 masked = monitor()
 os.rename("/run/udev/masked", "/run/udev/control")
 wanted = monitor(b"input", b"seat")
+sound = monitor(b"sound")
 quiet = [fd(masked), fd(monitor(b"drm")), fd(monitor(tag=b"missing"))]
 
 node, alias = b"/dev/input/event6", b"/dev/input/by-id/pad"
@@ -115,3 +116,23 @@ control.send(b"still listening")
 event(b"remove", 3)
 assert all(not os.path.lexists(path) for path in (node, alias, hidden))
 print("libudev remove seq=3: node, alias, and hidden mount point are gone", flush=True)
+
+control.send(b"removed")
+for expected, seq in [(b"add", 4), (b"change", 5)]:
+    assert select.select([fd(sound)], [], [], 5)[0], f"no sound {expected!r}"
+    device = receive(sound)
+    assert device and action(device) == expected and seqnum(device) == seq
+    assert subsystem(device) == b"sound"
+    if expected == b"add":
+        assert devnode(device) == b"/dev/snd/controlC2"
+    else:
+        assert devpath(device) == b"/devices/virtual/sound/card2" and devnode(device) is None
+        assert property_value(device, b"SOUND_INITIALIZED") == b"1"
+        assert property_value(device, b"ID_MODEL") == b"Headset"
+        assert property_value(device, b"USEC_INITIALIZED") == b"3456"
+        assert has_current_tag(device, b"seat") and not has_tag(device, b"uaccess")
+        with open("/dev/snd/controlC2", "rb") as dev:
+            assert dev.read(1) == b""
+    unref(device)
+assert not select.select([fd(wanted), *quiet], [], [], 0)[0]
+print("libudev change seq=5: initialized sound card follows its control node", flush=True)

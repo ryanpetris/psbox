@@ -148,7 +148,9 @@ fn sender(uid: u32) -> Result<()> {
     let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
     let mut events = DeviceEvents::new(ready.sender);
     let dev = devices::read_device_checked(&host, KEY.0, KEY.1)?.context("missing fixture record")?;
-    events.send(&dev, "add").context("send without a listener")?;
+    events
+        .notify(|sender, seq| sender.send(&dev, "add", seq))
+        .context("send without a listener")?;
 
     chan.send(&uid.to_ne_bytes(), &[])?;
     expect(&chan, b"listening")?;
@@ -197,6 +199,29 @@ fn sender(uid: u32) -> Result<()> {
     fs::rename(dev_rw.join("held"), dev_rw.join(".psbox"))?;
     reconcile.update(None);
     ensure!(reconcile.state.published.is_empty(), "retry left device mounted");
+    expect(&chan, b"removed")?;
+
+    // Reuse the fixture's /dev/null mount as the sound card's control node.
+    let card = "/devices/virtual/sound/card2";
+    let sys = Path::new("/dev/shm/sys/devices/virtual/sound/card2/controlC2");
+    fs::create_dir_all(sys)?;
+    symlink(sys, host.sys_dev_char.join("1:3"))?;
+    symlink("/sys/class/sound", sys.join("subsystem"))?;
+    fs::write(sys.join("uevent"), "MAJOR=1\nMINOR=3\nDEVNAME=snd/controlC2\n")?;
+    fs::create_dir(host.dev.join("snd"))?;
+    symlink("../input/event6", host.dev.join("snd/controlC2"))?;
+    fs::write(host.udev_data.join("c1:3"), "I:2345\nG:uaccess\nQ:uaccess\n")?;
+    fs::write(
+        host.udev_data.join("+sound:card2"),
+        "I:3456\nE:SOUND_INITIALIZED=1\nE:ID_MODEL=Headset\nG:seat\nQ:seat\n",
+    )?;
+    reconcile.policy = &[DeviceClass::Alsa];
+    reconcile.update(None);
+    host_sender.send_card(&host, card, 44)?;
+    let devices::Received::Event(event) = outside.receive()? else {
+        bail!("missing host sound card event");
+    };
+    reconcile.update(Some(event));
     ensure!(child.wait()?.success(), "libudev listener failed");
     ensure!(
         !poll_readable(&[outside.as_fd()], 0)?[0],

@@ -145,7 +145,9 @@ namespace or enumerating devices. The monitor requires a userspace
 multicast sender and kernel-supplied credentials. The host network
 namespace's kernel requires `CAP_NET_ADMIN` to send to group 2. The
 credential UID can be unmapped in the supervisor's user namespace. The
-monitor ignores block devices and parent events without device nodes.
+monitor ignores block devices. Among parent events without device nodes,
+it handles only successful change events on `sound/cardN` with
+`SOUND_INITIALIZED=1` and ignores the rest.
 
 Each processed character-device event prompts a fresh read of that
 device number. The supervisor checks the current udev database, sysfs,
@@ -208,6 +210,14 @@ Current sysfs supplies optional identity such as `DEVTYPE` and `DRIVER`.
 add notification keeps the published device mounted. A remove notification
 is sent only after detach succeeds and uses cached metadata even when host
 sysfs and database records are gone.
+
+In a private network namespace, the supervisor also sends a sound card
+change notification when udev signals `SOUND_INITIALIZED=1` with a
+successful change event on `sound/cardN`. It does so only when the
+matching `/dev/snd/controlCN` is already published for that exact card.
+This lets ALSA applications discover the card once udev finishes
+processing its nodes. The notification uses the card's own udev properties
+and grants no device access.
 
 Failed link publication rolls back the mount and any links already made.
 The supervisor sends remove only for a device that was fully published

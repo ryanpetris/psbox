@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
-use super::{Device, valid_dev_name, valid_key, valid_subsystem, valid_tag};
+use super::{Device, HostPaths, parse_database, valid_dev_name, valid_key, valid_subsystem, valid_tag};
 use crate::sys::cvt_int;
 
 const HEADER: usize = 40;
@@ -12,10 +12,13 @@ const MAX_IN: usize = 65536;
 const MAGIC: u32 = 0xfeedcafe;
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct Event {
-    pub key: (u32, u32),
+pub enum Event {
     /// A failed or processing event can withdraw access, but cannot publish.
-    pub failed: bool,
+    Node {
+        key: (u32, u32),
+        failed: bool,
+    },
+    SoundCard(String),
 }
 
 pub(super) fn processing_property(key: &[u8]) -> bool {
@@ -91,7 +94,17 @@ fn parse_packet(buf: &[u8]) -> Option<Received> {
             return None;
         }
     }
-    if subsystem == Some(b"block") || (major.is_none() && minor.is_none() && name.is_none()) {
+    if major.is_none() && minor.is_none() && name.is_none() {
+        if !failed
+            && !malformed
+            && subsystem == Some(b"sound")
+            && let Some(path) = initialized_card(fields)
+        {
+            return Some(Received::Event(Event::SoundCard(path.into())));
+        }
+        return Some(Received::Ignored);
+    }
+    if subsystem == Some(b"block") {
         return Some(Received::Ignored);
     }
 
@@ -102,10 +115,24 @@ fn parse_packet(buf: &[u8]) -> Option<Received> {
     }
     let major = std::str::from_utf8(major?).ok()?.parse().ok()?;
     let minor = std::str::from_utf8(minor?).ok()?.parse().ok()?;
-    Some(Received::Event(Event {
+    Some(Received::Event(Event::Node {
         key: (major, minor),
         failed,
     }))
+}
+
+fn initialized_card(fields: &[u8]) -> Option<&str> {
+    let value = |prefix: &[u8]| {
+        let mut values = fields.split(|&c| c == 0).filter_map(|field| field.strip_prefix(prefix));
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
+    };
+    if value(b"ACTION=")? != b"change" || value(b"SOUND_INITIALIZED=")? != b"1" {
+        return None;
+    }
+    let path = std::str::from_utf8(value(b"DEVPATH=")?).ok()?;
+    let (_, number) = path.rsplit_once("/sound/card")?;
+    (valid_devpath(path) && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(path)
 }
 
 fn socket(groups: u32) -> io::Result<OwnedFd> {
@@ -219,7 +246,33 @@ impl Sender {
     }
 
     pub fn send(&self, dev: &Device, action: &str, seq: u64) -> io::Result<()> {
-        let bytes = encode(dev, action, seq)?;
+        self.send_packet(&encode(dev, action, seq)?)
+    }
+
+    pub fn send_card(&self, host: &HostPaths, path: &str, seq: u64) -> io::Result<()> {
+        let (_, card) = path.rsplit_once('/').ok_or_else(invalid)?;
+        let bytes = match std::fs::read(host.udev_data.join(format!("+sound:{card}"))) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let db = parse_database(&bytes).ok_or_else(invalid)?;
+        if db.props.get("SOUND_INITIALIZED").is_none_or(|v| v != "1")
+            || db.props.keys().any(|k| processing_property(k.as_bytes()))
+        {
+            return Ok(());
+        }
+        let mut props = db.props;
+        for key in ["DEVNAME", "MAJOR", "MINOR", "DEVLINKS", "DEVTYPE", "DRIVER"] {
+            props.remove(key);
+        }
+        props.insert("ACTION".into(), "change".into());
+        props.insert("DEVPATH".into(), path.into());
+        props.insert("SUBSYSTEM".into(), "sound".into());
+        self.send_packet(&encode_packet(props, db.initialized, &db.tags, &db.current_tags, seq)?)
+    }
+
+    fn send_packet(&self, bytes: &[u8]) -> io::Result<()> {
         // SAFETY: initialized destination and live byte buffer.
         let n = unsafe {
             let mut addr: libc::sockaddr_nl = std::mem::zeroed();
@@ -275,31 +328,19 @@ fn bloom(tags: &[String]) -> u64 {
     })
 }
 
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid udev notification")
+}
+
 fn encode(dev: &Device, action: &str, seq: u64) -> io::Result<Vec<u8>> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid udev notification");
-    if seq == 0
-        || !matches!(action, "add" | "remove")
+    if !matches!(action, "add" | "remove")
         || !valid_devpath(&dev.devpath)
         || !valid_dev_name(&dev.devname)
         || !valid_subsystem(&dev.subsystem)
     {
         return Err(invalid());
     }
-    // Keep public device properties. Identity, filters, and actions come
-    // from the normalized device that was actually published.
-    let mut props: BTreeMap<String, String> = dev
-        .props
-        .iter()
-        .filter(|(k, _)| {
-            !k.starts_with('.')
-                && !k.starts_with("UDEV_WORKER_")
-                && !matches!(
-                    k.as_str(),
-                    "ID_PROCESSING" | "USEC_INITIALIZED" | "SYNTH_UUID" | "DEVPATH_OLD"
-                )
-        })
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+    let mut props = dev.props.clone();
     for (k, v) in [
         ("ACTION", action.into()),
         ("DEVPATH", dev.devpath.clone()),
@@ -307,26 +348,8 @@ fn encode(dev: &Device, action: &str, seq: u64) -> io::Result<Vec<u8>> {
         ("DEVNAME", format!("/dev/{}", dev.devname)),
         ("MAJOR", dev.major.to_string()),
         ("MINOR", dev.minor.to_string()),
-        ("SEQNUM", seq.to_string()),
-        ("UDEV_DATABASE_VERSION", "1".into()),
     ] {
         props.insert(k.into(), v);
-    }
-    if let Some(i) = dev.initialized {
-        props.insert("USEC_INITIALIZED".into(), i.to_string());
-    }
-    for (k, tags) in [("TAGS", &dev.tags), ("CURRENT_TAGS", &dev.current_tags)] {
-        if tags.iter().any(|t| !valid_tag(t)) {
-            return Err(invalid());
-        }
-        props.insert(
-            k.into(),
-            if tags.is_empty() {
-                String::new()
-            } else {
-                format!(":{}:", tags.join(":"))
-            },
-        );
     }
     if dev.links.iter().any(|l| !valid_dev_name(l)) {
         return Err(invalid());
@@ -339,6 +362,47 @@ fn encode(dev: &Device, action: &str, seq: u64) -> io::Result<Vec<u8>> {
             .collect::<Vec<_>>()
             .join(" "),
     );
+    encode_packet(props, dev.initialized, &dev.tags, &dev.current_tags, seq)
+}
+
+fn encode_packet(
+    mut props: BTreeMap<String, String>,
+    initialized: Option<u64>,
+    tags: &[String],
+    current_tags: &[String],
+    seq: u64,
+) -> io::Result<Vec<u8>> {
+    if seq == 0 {
+        return Err(invalid());
+    }
+    let subsystem = hash(&props["SUBSYSTEM"]);
+    let devtype = props.get("DEVTYPE").map_or(0, |v| hash(v));
+    props.retain(|k, _| {
+        !k.starts_with('.')
+            && !k.starts_with("UDEV_WORKER_")
+            && !matches!(
+                k.as_str(),
+                "ID_PROCESSING" | "USEC_INITIALIZED" | "SYNTH_UUID" | "DEVPATH_OLD"
+            )
+    });
+    props.insert("SEQNUM".into(), seq.to_string());
+    props.insert("UDEV_DATABASE_VERSION".into(), "1".into());
+    if let Some(i) = initialized {
+        props.insert("USEC_INITIALIZED".into(), i.to_string());
+    }
+    for (k, tags) in [("TAGS", tags), ("CURRENT_TAGS", current_tags)] {
+        if tags.iter().any(|t| !valid_tag(t)) {
+            return Err(invalid());
+        }
+        props.insert(
+            k.into(),
+            if tags.is_empty() {
+                String::new()
+            } else {
+                format!(":{}:", tags.join(":"))
+            },
+        );
+    }
     let mut out = vec![0u8; HEADER];
     for (k, v) in props {
         if !valid_key(&k) || v.contains('\0') {
@@ -355,9 +419,9 @@ fn encode(dev: &Device, action: &str, seq: u64) -> io::Result<Vec<u8>> {
     out[16..20].copy_from_slice(&(HEADER as u32).to_ne_bytes());
     let len = u32::try_from(out.len() - HEADER).map_err(|_| invalid())?;
     out[20..24].copy_from_slice(&len.to_ne_bytes());
-    out[24..28].copy_from_slice(&hash(&dev.subsystem).to_be_bytes());
-    out[28..32].copy_from_slice(&dev.props.get("DEVTYPE").map_or(0, |v| hash(v)).to_be_bytes());
-    out[32..40].copy_from_slice(&bloom(&dev.tags).to_be_bytes());
+    out[24..28].copy_from_slice(&subsystem.to_be_bytes());
+    out[28..32].copy_from_slice(&devtype.to_be_bytes());
+    out[32..40].copy_from_slice(&bloom(tags).to_be_bytes());
     Ok(out)
 }
 
@@ -489,13 +553,40 @@ mod tests {
     }
 
     #[test]
+    fn only_initialized_sound_card_changes_are_parent_hints() {
+        let card = "/devices/virtual/sound/card12";
+        let fields = format!("SUBSYSTEM=sound\0ACTION=change\0DEVPATH={card}\0SOUND_INITIALIZED=1\0");
+        let read = |payload: &str| parse(&packet(payload.as_bytes()), 2, 42, true, 0);
+        assert_eq!(read(&fields), Received::Event(Event::SoundCard(card.into())));
+        for ignored in [
+            fields.replace("SUBSYSTEM=sound", "SUBSYSTEM=input"),
+            fields.replace("change", "add"),
+            fields.replace("change", "remove"),
+            fields.replace("SOUND_INITIALIZED=1\0", ""),
+            fields.replace("INITIALIZED=1", "INITIALIZED=0"),
+            fields.replace("card12", "card"),
+            fields.replace("card12", "card12/pcmC12D0c"),
+            fields.replace("virtual", ".."),
+            format!("{fields}ID_PROCESSING=1\0"),
+            format!("{fields}UDEV_WORKER_FAILED=1\0"),
+            format!("{fields}BOGUS\0"),
+            format!("{fields}ACTION=add\0"),
+            format!("{fields}DEVPATH=/devices/sound/card1\0"),
+            format!("{fields}SOUND_INITIALIZED=0\0"),
+        ] {
+            assert_eq!(read(&ignored), Received::Ignored, "{ignored:?}");
+        }
+    }
+
+    #[test]
     fn character_hint_keeps_only_the_key_and_failure_markers() {
         let read = |payload: &[u8]| parse(&packet(payload), 2, u32::MAX, true, 0);
-        let hint = |failed| Received::Event(Event { key: (13, 70), failed });
+        let hint = |failed| Received::Event(Event::Node { key: (13, 70), failed });
         for suffix in [
             b"ACTION=add\0SEQNUM=bad\0DEVLINKS=invalid\0STRANGE=\xff\0".as_slice(),
             b"ACTION=remove\0",
             b"ACTION=bind\0",
+            b"ACTION=change\0ACTION=add\0",
         ] {
             assert_eq!(read(&[IDENTITY, suffix].concat()), hint(false));
         }

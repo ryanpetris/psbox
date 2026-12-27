@@ -41,8 +41,10 @@ event node and its alias on add. It measures both the add packet and the
 cached remove packet after detach above that threshold, and checks each
 packet's subsystem, properties (including the final property), and current
 and historical tags. A forced detach failure leaves the listener running
-until cleanup succeeds. Separate network namespaces keep both directions of
-test traffic off the host.
+until cleanup succeeds. For a sound card, the monitor receives the control
+node add and then the card change, and verifies it can open the control
+node. Separate network namespaces keep both directions of test traffic off
+the host.
 
 This test covers device publication and monitor delivery. Physical input
 and RetroArch controller discovery require a real controller and application.
