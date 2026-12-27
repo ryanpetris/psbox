@@ -263,12 +263,9 @@ impl Reconcile<'_> {
             let current = snapshot.as_ref().map(|s| &s.device);
             if previous.is_none() && current.is_none() {
                 // A vanished input record could have qualified a hidraw node even if its own mount failed.
-                related.extend(
-                    self.state
-                        .published
-                        .iter()
-                        .filter_map(|(&key, p)| p.snapshot.device.gamepad_hid.then_some(key)),
-                );
+                related.extend(self.state.published.iter().filter_map(|(&key, p)| {
+                    (p.snapshot.device.subsystem == "hidraw" && p.snapshot.device.gamepad).then_some(key)
+                }));
             }
             for input in previous
                 .filter(|old| current.is_none_or(|new| new.devpath != old.devpath))
@@ -638,7 +635,7 @@ mod tests {
                 links: vec![LINK.into()],
                 props: BTreeMap::from([("ID_INPUT_JOYSTICK".into(), "1".into())]),
                 tags: vec!["seat".into()],
-                gamepad_hid: false,
+                gamepad: true,
             },
             node: NodeId {
                 filesystem: 1,
@@ -921,12 +918,7 @@ mod tests {
     fn an_unpublished_device_can_release_a_shared_alias() {
         for removed in [false, true] {
             let mut t = Test::shared_alias(OTHER);
-            t.io.host
-                .get_mut(&OTHER)
-                .unwrap()
-                .device
-                .props
-                .insert("ID_INPUT_KEYBOARD".into(), "1".into());
+            t.io.host.get_mut(&OTHER).unwrap().device.gamepad = false;
             t.reconcile().scan();
             assert!(!t.io.links.contains_key(LINK));
             assert_eq!(t.io.notifications.len(), 1);
@@ -983,12 +975,7 @@ mod tests {
 
         t.io.host.get_mut(&KEY).unwrap().device.props.remove("ID_PROCESSING");
         t.reconcile().check(KEY, true);
-        t.io.host
-            .get_mut(&KEY)
-            .unwrap()
-            .device
-            .props
-            .insert("ID_INPUT_KEYBOARD".into(), "1".into());
+        t.io.host.get_mut(&KEY).unwrap().device.gamepad = false;
         t.reconcile().check(KEY, false);
         assert_eq!(t.io.operations.last().unwrap(), "remove");
         assert!(t.state.published.is_empty());
@@ -1019,6 +1006,7 @@ mod tests {
         let mut t = Test::default();
         let mut hid = snapshot();
         hid.device.subsystem = "hidraw".into();
+        hid.device.gamepad = false;
         hid.device.minor = OTHER.1;
         hid.device.devname = "hidraw0".into();
         hid.device.links.clear();
@@ -1029,12 +1017,12 @@ mod tests {
         for fail_link in [None, Some(LINK)] {
             t.io.fail_link = fail_link;
             t.io.host.insert(KEY, snapshot());
-            t.io.host.get_mut(&OTHER).unwrap().device.gamepad_hid = true;
+            t.io.host.get_mut(&OTHER).unwrap().device.gamepad = true;
             t.reconcile().check(KEY, true);
             assert!(t.state.published.contains_key(&OTHER));
             assert_eq!(t.state.published.contains_key(&KEY), fail_link.is_none());
             t.io.host.remove(&KEY);
-            t.io.host.get_mut(&OTHER).unwrap().device.gamepad_hid = false;
+            t.io.host.get_mut(&OTHER).unwrap().device.gamepad = false;
             t.reconcile().check(KEY, true);
             assert!(t.state.published.is_empty());
         }

@@ -74,8 +74,12 @@ fn fixture_host() -> Result<HostPaths> {
     symlink(&sys, host.sys_dev_char.join("1:3"))?;
     symlink("/sys/class/input", sys.join("subsystem"))?;
     fs::write(sys.join("uevent"), "MAJOR=1\nMINOR=3\nDEVNAME=input/event6\n")?;
+    let caps = sys.join("device/capabilities");
+    fs::create_dir_all(&caps)?;
+    fs::write(caps.join("key"), "1000000000000 0 8000000000 0 0\n")?;
+    fs::write(caps.join("sw"), "0\n")?;
     let mut record = String::from(
-        "I:1234\nE:ID_INPUT_JOYSTICK=1\nE:WL_SEAT=game\nE:PAD-PROFILE=usb\nG:old\nG:seat\nQ:seat\nS:input/by-id/pad\n",
+        "I:1234\nE:ID_INPUT_JOYSTICK=1\nE:WL_SEAT=game\nE:PAD-PROFILE=usb\nG:old\nG:seat\nG:power-switch\nQ:power-switch\nQ:seat\nS:input/by-id/pad\n",
     );
     for n in 0..16 {
         record.push_str(&format!("E:ZZ_PADDING_{n:02}={}\n", "x".repeat(600)));

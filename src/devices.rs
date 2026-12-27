@@ -46,9 +46,8 @@ pub struct Device {
     pub props: BTreeMap<String, String>,
     /// udev tags (`G:` lines), such as `uaccess` or `power-switch`.
     pub tags: Vec<String>,
-    /// For `hidraw` nodes: whether the same HID device has an input device
-    /// that is a gamepad.
-    pub gamepad_hid: bool,
+    /// A joystick input node or the hidraw node of a qualifying joystick.
+    pub gamepad: bool,
 }
 
 /// Parses a udev database file name such as `c81:2`.
@@ -145,7 +144,16 @@ pub fn read_device_checked(host: &HostPaths, major: u32, minor: u32) -> io::Resu
                 Err(e) => return Err(e),
             }
         }
-        let gamepad_hid = subsystem == "hidraw" && hid_has_gamepad(host, &sys);
+        let gamepad = match subsystem {
+            "input" => {
+                devname.starts_with("input/")
+                    && props.get("ID_INPUT_JOYSTICK").is_some_and(|v| v == "1")
+                    && props.get("ID_INPUT_KEYBOARD").is_none_or(|v| v != "1")
+                    && allows_gamepad_controls(&sys)
+            }
+            "hidraw" => hid_has_gamepad(host, &sys),
+            _ => false,
+        };
         Ok(Device {
             major,
             minor,
@@ -157,7 +165,7 @@ pub fn read_device_checked(host: &HostPaths, major: u32, minor: u32) -> io::Resu
             links: db.links,
             props,
             tags: db.tags,
-            gamepad_hid,
+            gamepad,
         })
     };
     match read() {
@@ -272,6 +280,45 @@ pub fn hidraw_siblings(host: &HostPaths, input: &Device) -> Vec<(u32, u32)> {
         .collect()
 }
 
+/// Udev tags ordinary keys such as a controller's Share button as power
+/// switches. Check the keys and switches logind handles on the input node.
+fn allows_gamepad_controls(sys: &Path) -> bool {
+    // Linux input-event-codes.h
+    const KEY_POWER: usize = 116;
+    const KEY_SLEEP: usize = 142;
+    const KEY_SUSPEND: usize = 205;
+    const KEY_POWER2: usize = 356;
+    const KEY_RESTART: usize = 408;
+    const SW_LID: usize = 0;
+    const SW_DOCK: usize = 5;
+
+    let caps = sys.join("device/capabilities");
+    excludes_codes(
+        &caps.join("key"),
+        &[KEY_POWER, KEY_SLEEP, KEY_SUSPEND, KEY_POWER2, KEY_RESTART],
+    ) && excludes_codes(&caps.join("sw"), &[SW_LID, SW_DOCK])
+}
+
+fn excludes_codes(path: &Path, codes: &[usize]) -> bool {
+    // Sysfs prints unsigned long words most significant first.
+    const WIDTH: usize = usize::BITS as usize;
+    let Ok(mask) = fs::read_to_string(path) else {
+        return false;
+    };
+    for (i, word) in mask.trim_end().rsplit(' ').enumerate() {
+        let Ok(bits) = usize::from_str_radix(word, 16) else {
+            return false;
+        };
+        if codes
+            .iter()
+            .any(|&code| code / WIDTH == i && bits & (1 << (code % WIDTH)) != 0)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether the HID device a `hidraw` node belongs to (`<hid>/hidraw/hidrawN`)
 /// also has a gamepad input device (`<hid>/input/inputM/eventK`).
 fn hid_has_gamepad(host: &HostPaths, hidraw: &Path) -> bool {
@@ -308,17 +355,7 @@ pub fn matches(dev: &Device, class: DeviceClass) -> bool {
         DeviceClass::Camera => {
             dev.subsystem == "video4linux" && prop("ID_V4L_CAPABILITIES").is_some_and(|c| c.contains(":capture:"))
         }
-        // udev also marks some keyboard side interfaces as joysticks (for
-        // example the "System Control" interface of a keyboard module), so
-        // anything that is a keyboard or a power/sleep key source is excluded.
-        DeviceClass::Gamepad => {
-            (dev.subsystem == "input"
-                && dev.devname.starts_with("input/")
-                && prop("ID_INPUT_JOYSTICK") == Some("1")
-                && prop("ID_INPUT_KEYBOARD") != Some("1")
-                && !dev.tags.iter().any(|t| t == "power-switch"))
-                || dev.gamepad_hid
-        }
+        DeviceClass::Gamepad => dev.gamepad,
         DeviceClass::Alsa => dev.subsystem == "sound" && dev.devname.starts_with("snd/"),
         // Set by systemd's 60-fido-id.rules (fido_id reads the report
         // descriptor), only on the interface that speaks FIDO.
@@ -444,6 +481,12 @@ mod tests {
         fs::write(host.udev_data.join(format!("c{key}")), db).unwrap();
         let sys = root.join("sys/devices").join(key);
         fs::create_dir_all(&sys).unwrap();
+        if subsystem == "input" {
+            let caps = sys.join("device/capabilities");
+            fs::create_dir_all(&caps).unwrap();
+            fs::write(caps.join("key"), "1000000000000 0 0 0 0\n").unwrap();
+            fs::write(caps.join("sw"), "0\n").unwrap();
+        }
         fs::create_dir_all(&host.sys_dev_char).unwrap();
         symlink(&sys, host.sys_dev_char.join(key)).unwrap();
         let (major, minor) = key.split_once(':').unwrap();
@@ -527,15 +570,21 @@ mod tests {
             &root,
             "13:64",
             "input",
-            "N:input/event0\nE:ID_INPUT_KEYBOARD=1\n",
+            "N:input/event0\nE:ID_INPUT_JOYSTICK=1\nE:ID_INPUT_KEYBOARD=1\n",
         );
         add(
             &host,
             &root,
             "13:74",
             "input",
-            "N:input/event10\nE:ID_INPUT_JOYSTICK=1\nE:ID_INPUT_KEY=1\nG:power-switch\nG:uaccess\n",
+            "N:input/event10\nE:ID_INPUT_JOYSTICK=1\nE:ID_INPUT_KEY=1\nG:power-switch\nQ:power-switch\nG:uaccess\n",
         );
+        // BTN_SOUTH and KEY_RECORD (the Share button).
+        fs::write(
+            host.sys_dev_char.join("13:74/device/capabilities/key"),
+            "1000000000000 0 8000000000 0 0\n",
+        )
+        .unwrap();
         add(
             &host,
             &root,
@@ -560,10 +609,7 @@ mod tests {
         assert!(class((226, 0)).is_empty());
         assert_eq!(class((13, 70)), vec![DeviceClass::Gamepad]);
         assert!(class((13, 64)).is_empty(), "keyboards are never gamepads");
-        assert!(
-            class((13, 74)).is_empty(),
-            "power-key interfaces flagged as joysticks are excluded"
-        );
+        assert_eq!(class((13, 74)), vec![DeviceClass::Gamepad]);
         assert_eq!(
             class((166, 0)),
             vec![DeviceClass::Usb {
@@ -578,6 +624,37 @@ mod tests {
         found.sort();
         assert_eq!(found.len(), 8);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn gamepad_checks_power_controls_even_without_a_tag() {
+        let root = tempdir("controls");
+        let host = fake_host(&root);
+        add(&host, &root, "13:0", "input", "N:input/js0\nE:ID_INPUT_JOYSTICK=1\n");
+        let caps = host.sys_dev_char.join("13:0/device/capabilities");
+        let allowed = || matches(&read_device(&host, 13, 0).unwrap(), DeviceClass::Gamepad);
+        for key in [
+            "10000000000000 0",     // KEY_POWER
+            "4000 0 0",             // KEY_SLEEP
+            "2000 0 0 0",           // KEY_SUSPEND
+            "1000000000 0 0 0 0 0", // KEY_POWER2
+            "1000000 0 0 0 0 0 0",  // KEY_RESTART
+            "invalid",
+            "",
+        ] {
+            fs::write(caps.join("key"), key).unwrap();
+            assert!(!allowed(), "{key:?}");
+        }
+        fs::write(caps.join("key"), "0\n").unwrap();
+        for sw in ["1", "20", "invalid"] {
+            fs::write(caps.join("sw"), sw).unwrap();
+            assert!(!allowed(), "{sw}");
+        }
+        fs::write(caps.join("sw"), "4\n").unwrap(); // SW_HEADPHONE_INSERT
+        assert!(allowed());
+        fs::remove_file(caps.join("sw")).unwrap();
+        assert!(!allowed());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -607,15 +684,26 @@ mod tests {
                 let ev_dir = dir.join("input/input9/event20");
                 fs::create_dir_all(&ev_dir).unwrap();
                 fs::write(ev_dir.join("dev"), format!("{ev}\n")).unwrap();
-                add(&host, &root, ev, "input", "N:input/event20\nE:ID_INPUT_JOYSTICK=1\n");
+                add(
+                    &host,
+                    &root,
+                    ev,
+                    "input",
+                    "N:input/event20\nE:ID_INPUT_JOYSTICK=1\nG:power-switch\nQ:uaccess\n",
+                );
             }
         }
         let pad = read_device(&host, 243, 0).unwrap();
         let mut input = read_device(&host, 13, 80).unwrap();
         input.devpath = "/devices/hid-pad/input/input9/event20".into();
         assert_eq!(hidraw_siblings(&host, &input), [(243, 0)]);
-        assert!(pad.gamepad_hid);
         assert_eq!(classify(&pad, &[DeviceClass::Gamepad]), vec![DeviceClass::Gamepad]);
+        fs::write(
+            host.sys_dev_char.join("13:80/device/capabilities/key"),
+            "10000000000000 0\n",
+        )
+        .unwrap();
+        assert!(!matches(&read_device(&host, 243, 0).unwrap(), DeviceClass::Gamepad));
         let key = read_device(&host, 243, 1).unwrap();
         assert!(classify(&key, &[DeviceClass::Gamepad]).is_empty());
         fs::remove_dir_all(&root).unwrap();

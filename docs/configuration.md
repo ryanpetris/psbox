@@ -192,7 +192,7 @@ on. Writing `devices: { camera: true }` keeps the other defaults;
 | --- | --- |
 | `gpu` | `drm` render nodes (`dri/renderD*`) |
 | `camera` | `video4linux` devices with `:capture:` in `ID_V4L_CAPABILITIES` |
-| `gamepad` | `input` nodes with `ID_INPUT_JOYSTICK=1`, excluding keyboards and devices tagged `power-switch`; and `hidraw` nodes whose HID device has such an input node |
+| `gamepad` | `input` nodes with `ID_INPUT_JOYSTICK=1`, excluding keyboards and nodes with power, sleep, suspend, restart, lid, or dock controls, plus `hidraw` nodes on the same HID device as a qualifying input node |
 | `security-key` | `hidraw` nodes with `ID_SECURITY_TOKEN=1` (set by systemd's `60-fido-id.rules` from the HID report descriptor): the FIDO interface of a key, for passkeys and U2F, without its other interfaces such as an OTP keyboard |
 | `alsa` | `sound` nodes under `snd/`, for apps that bypass PipeWire |
 | `usb` | A list of `<vendor>:<product>` ids (four hex digits each): every node whose `ID_VENDOR_ID` and `ID_MODEL_ID` match |

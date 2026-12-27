@@ -383,7 +383,7 @@ mod tests {
             props: BTreeMap::from([("ID_INPUT_JOYSTICK".into(), "1".into())]),
             tags: vec!["seat".into()],
             current_tags: vec!["seat".into()],
-            gamepad_hid: false,
+            gamepad: true,
         }
     }
 
