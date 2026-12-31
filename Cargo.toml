@@ -16,7 +16,6 @@ anstream = "1.0.1"
 anstyle = "1.0.15"
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
-clap_complete = { version = "=4.6.12", features = ["unstable-dynamic"] }
 libc = "0.2.191"
 oxiri = "=0.3.1"
 percent-encoding = "=2.3.2"

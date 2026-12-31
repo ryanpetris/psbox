@@ -32,17 +32,17 @@ pub struct Options {
     #[arg(long, value_name = "NAME")]
     profile: Vec<String>,
     /// Start from a config file, after the profiles.
-    #[arg(long, value_name = "FILE", value_hint = clap::ValueHint::FilePath)]
+    #[arg(long, value_name = "FILE")]
     file: Option<PathBuf>,
     /// Give the sandbox the portal identity of this desktop entry id; the
     /// host portal must accept it.
     #[arg(long, value_name = "ID")]
     app_id: Option<String>,
     /// Share a host path read-write, at the same path or at DST.
-    #[arg(long, value_name = "SRC[:DST]", value_hint = clap::ValueHint::AnyPath)]
+    #[arg(long, value_name = "SRC[:DST]")]
     bind: Vec<String>,
     /// Share a host path read-only, at the same path or at DST.
-    #[arg(long, value_name = "SRC[:DST]", value_hint = clap::ValueHint::AnyPath)]
+    #[arg(long, value_name = "SRC[:DST]")]
     ro_bind: Vec<String>,
 }
 

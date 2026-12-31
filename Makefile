@@ -17,7 +17,7 @@ export PKGREL ?= 1
 DEB_DISTRIBUTION ?= unstable
 PACKAGE_DIR := target/package
 
-.PHONY: all build test test/devices fmt check check/fmt check/clippy check/deny check/version \
+.PHONY: all build test test/completions test/devices fmt check check/fmt check/clippy check/deny check/version \
 	fuzz release dist checksums source package-arch package-deb install dev/install clean
 
 all: build
@@ -27,6 +27,9 @@ build:
 
 test:
 	$(CARGO) test
+
+test/completions: build
+	zsh -f scripts/completions.zsh
 
 DEVICE_TEST := supervisor::device::native::private_libudev
 
@@ -38,7 +41,7 @@ fmt:
 	$(CARGO) fmt
 
 # Everything a change must pass.
-check: check/fmt check/clippy test check/deny
+check: check/fmt check/clippy test test/completions check/deny
 
 check/fmt:
 	$(CARGO) fmt --check

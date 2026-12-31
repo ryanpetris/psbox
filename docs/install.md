@@ -22,8 +22,8 @@ Each release has an Arch package (`psbox-<version>-<rel>-x86_64.pkg.tar.zst`)
 and Debian packages for amd64 and arm64 (`psbox_<version>-<rel>_<arch>.deb`,
 built on Debian 13). They are native builds, linked against the
 distribution's C library; the [archives](#from-a-release-archive) hold the
-static binary. They install the binary, the user units, and the bash
-and zsh completions, and depend on `dbus` and `systemd`; `passt`,
+static binary. They install the binary, the user units, and the Bash
+and Zsh completions, and depend on `dbus` and `systemd`; `passt`,
 `xdg-desktop-portal`, and `xwayland-satellite` are optional:
 
 ```sh
@@ -81,14 +81,18 @@ psbox run <name>           # start, or join, the sandbox
 
 ## Shell completions
 
-Completions are dynamic: the shell calls back into psbox, which completes
-commands, flags, flag values, and sandbox names. Load them at shell startup
-rather than saving the script, so they always match the binary:
+The Arch and Debian packages install Bash and Zsh completions. For manual
+installs, put `psbox` on `PATH` and source the completion script at shell
+startup, after `compinit` in Zsh:
 
 ```sh
 echo 'source <(psbox completions bash)' >> ~/.bashrc
 echo 'source <(psbox completions zsh)' >> ~/.zshrc
 ```
+
+The shell completes commands, options, and paths. It asks `psbox` for
+configured sandbox names when needed, so new names appear without
+restarting the shell.
 
 ## Uninstall
 

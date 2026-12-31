@@ -3,11 +3,11 @@
 //! `check`, and `completions`.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
-use clap_complete::env::EnvCompleter;
 use serde::Serialize;
 
 use crate::devices::{self, HostPaths};
@@ -16,7 +16,7 @@ use crate::protocol::{Hotplug, Request, Response};
 use crate::spec::{AppSpec, DeviceClass, MountMode, Network, Spec};
 use crate::systemd::{self, Systemd};
 use crate::ui::{self, BOLD, CYAN, Cell, DIM, GREEN, RED, Table, YELLOW, paint};
-use crate::{client, install, sys};
+use crate::{Completion, client, install, sys};
 
 /// One row of `psbox list`.
 #[derive(Serialize)]
@@ -1038,21 +1038,20 @@ pub fn open_uri(uri: &str) -> Result<i32> {
     })
 }
 
-/// Prints the script that registers psbox's completions with `shell`.
-/// Completion calls back into this binary, so the script is best sourced
-/// fresh at shell startup rather than saved.
-pub fn completions(shell: &dyn EnvCompleter) -> Result<i32> {
-    let argv0 = std::env::args_os()
-        .next()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "psbox".into());
-    let completer = if argv0.is_relative() && argv0.components().count() > 1 {
-        std::env::current_dir()?.join(argv0)
-    } else {
-        argv0
-    };
+pub fn completions(output: Completion) -> Result<i32> {
     let mut out = std::io::stdout().lock();
-    shell.write_registration("COMPLETE", "psbox", "psbox", &completer.to_string_lossy(), &mut out)?;
+    match output {
+        Completion::Bash => out.write_all(include_str!("assets/psbox.bash").as_bytes())?,
+        Completion::Zsh => out.write_all(include_str!("assets/psbox.zsh").as_bytes())?,
+        Completion::SandboxNames => {
+            let host = HostEnv::from_process()?;
+            for name in Spec::names(&host.config_dir)? {
+                if crate::spec::validate_sandbox_name(&name).is_ok() {
+                    writeln!(out, "{name}")?;
+                }
+            }
+        }
+    }
     Ok(0)
 }
 

@@ -30,7 +30,6 @@ or updating one.
 | `cfg-if` | 1.0.5 | MIT OR Apache-2.0 |  |
 | `clap` | 4.6.10 | MIT OR Apache-2.0 | yes |
 | `clap_builder` | 4.6.10 | MIT OR Apache-2.0 |  |
-| `clap_complete` | 4.6.12 | MIT OR Apache-2.0 | yes |
 | `clap_derive` | 4.6.9 | MIT OR Apache-2.0 |  |
 | `clap_lex` | 1.1.2 | MIT OR Apache-2.0 |  |
 | `colorchoice` | 1.0.6 | MIT OR Apache-2.0 |  |
@@ -50,7 +49,6 @@ or updating one.
 | `heck` | 0.5.0 | MIT OR Apache-2.0 |  |
 | `hex` | 0.4.3 | MIT OR Apache-2.0 |  |
 | `hybrid-array` | 0.4.16 | MIT OR Apache-2.0 |  |
-| `is_executable` | 1.0.6 | MIT OR Apache-2.0 |  |
 | `is_terminal_polyfill` | 1.70.2 | MIT OR Apache-2.0 |  |
 | `itoa` | 1.0.19 | MIT OR Apache-2.0 |  |
 | `keccak` | 0.2.2 | Apache-2.0 OR MIT |  |

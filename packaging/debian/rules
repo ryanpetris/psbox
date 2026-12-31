@@ -28,10 +28,9 @@ override_dh_auto_install:
 	install -Dm755 target/release/psbox debian/psbox/usr/bin/psbox
 	install -Dm644 units/psbox@.socket debian/psbox/usr/lib/systemd/user/psbox@.socket
 	install -Dm644 units/psbox@.service debian/psbox/usr/lib/systemd/user/psbox@.service
-	# The scripts call back into the binary by the name it was run as.
-	PATH="$(CURDIR)/target/release:$$PATH" psbox completions bash | \
+	target/release/psbox completions bash | \
 		install -Dm644 /dev/stdin debian/psbox/usr/share/bash-completion/completions/psbox
-	PATH="$(CURDIR)/target/release:$$PATH" psbox completions zsh | \
+	target/release/psbox completions zsh | \
 		install -Dm644 /dev/stdin debian/psbox/usr/share/zsh/vendor-completions/_psbox
 
 # The user units are enabled per sandbox by psbox itself, not at install.

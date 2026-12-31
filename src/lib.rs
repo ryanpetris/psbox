@@ -42,7 +42,6 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::builder::styling::Styles;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
-use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 
 #[derive(Parser)]
 #[command(
@@ -94,7 +93,6 @@ const GROUPS: &[(&str, &[&str])] = &[
 /// A sandbox and, optionally, one of its named instances.
 #[derive(clap::Args)]
 struct Target {
-    #[arg(add = ArgValueCandidates::new(sandbox_names))]
     sandbox: String,
     /// A named instance (shares the sandbox's home).
     #[arg(short, long)]
@@ -149,7 +147,6 @@ enum Cmd {
     },
     /// Run one of a sandbox's tasks in its own instance and wait for it.
     Task {
-        #[arg(add = ArgValueCandidates::new(sandbox_names))]
         sandbox: String,
         task: String,
         /// Also create the missing sources of mounts with `create: true`
@@ -168,7 +165,6 @@ enum Cmd {
     },
     /// A sandbox's config as psbox sees it, every default filled in.
     Config {
-        #[arg(add = ArgValueCandidates::new(sandbox_names))]
         sandbox: String,
         /// One of its tasks' config instead.
         #[arg(long)]
@@ -186,7 +182,6 @@ enum Cmd {
     Mount {
         #[command(flatten)]
         target: Target,
-        #[arg(value_hint = clap::ValueHint::AnyPath)]
         host: String,
         /// Destination in the sandbox (defaults to the host path).
         #[arg(long)]
@@ -203,11 +198,7 @@ enum Cmd {
     },
     /// Stop a running sandbox.
     Stop {
-        #[arg(
-            add = ArgValueCandidates::new(sandbox_names),
-            required_unless_present = "all",
-            conflicts_with = "all"
-        )]
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
         sandbox: Option<String>,
         /// A named instance (shares the sandbox's home).
         #[arg(short, long, conflicts_with = "all")]
@@ -238,14 +229,16 @@ enum Cmd {
     /// can start.
     Check {
         /// Check this sandbox and its tasks instead of the system.
-        #[arg(add = ArgValueCandidates::new(sandbox_names))]
         sandbox: Option<String>,
     },
     /// Print the shell completion script.
     #[command(after_help = "\x1b[1;32mSetup:\x1b[0m
   bash: echo 'source <(psbox completions bash)' >> ~/.bashrc
-  zsh:  echo 'source <(psbox completions zsh)' >> ~/.zshrc")]
-    Completions { shell: Shell },
+  zsh (after compinit): echo 'source <(psbox completions zsh)' >> ~/.zshrc")]
+    Completions {
+        #[arg(value_name = "SHELL")]
+        shell: Completion,
+    },
     /// Open a link in the host's default app through the OpenURI portal
     /// (the link handler inside sandboxes).
     #[command(hide = true)]
@@ -271,9 +264,11 @@ enum Cmd {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum Shell {
+enum Completion {
     Bash,
     Zsh,
+    #[value(hide = true)]
+    SandboxNames,
 }
 
 /// The command line, with the commands of the top-level help in groups.
@@ -328,21 +323,8 @@ fn color_arg(args: impl IntoIterator<Item = OsString>) -> clap::ColorChoice {
     }
 }
 
-/// Configured sandbox names, for completion.
-fn sandbox_names() -> Vec<CompletionCandidate> {
-    let Ok(host) = plan::HostEnv::from_process() else {
-        return Vec::new();
-    };
-    spec::Spec::names(&host.config_dir)
-        .unwrap_or_default()
-        .into_iter()
-        .map(CompletionCandidate::new)
-        .collect()
-}
-
 /// Runs the command line and returns the exit status.
 pub fn main() -> ExitCode {
-    clap_complete::CompleteEnv::with_factory(command).complete();
     let cli = match Cli::from_arg_matches(&command().get_matches()) {
         Ok(cli) => cli,
         Err(e) => e.exit(),
@@ -400,10 +382,7 @@ fn dispatch(cmd: Cmd) -> Result<i32> {
         Cmd::Devices { all, json } => cli::devices(all, json),
         Cmd::Check { sandbox: None } => cli::check(),
         Cmd::Check { sandbox: Some(name) } => cli::check_sandbox(&name),
-        Cmd::Completions { shell } => cli::completions(match shell {
-            Shell::Bash => &clap_complete::env::Bash,
-            Shell::Zsh => &clap_complete::env::Zsh,
-        }),
+        Cmd::Completions { shell } => cli::completions(shell),
         Cmd::OpenUri { uri } => cli::open_uri(&uri),
         Cmd::Decorations { key, scale } => decorations::run(&key, scale),
         Cmd::Supervise { key } => {

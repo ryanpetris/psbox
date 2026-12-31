@@ -5,12 +5,13 @@
 Run from the repository root:
 
 ```sh
-make build          # debug build
-make test           # cargo test
-make fmt            # cargo fmt
-make check          # fmt check, clippy (native, amd64 and arm64 musl), tests, cargo-deny
-make release        # static release binaries for both targets
-make dev/install    # debug build plus user units pointing at it
+make build              # debug build
+make test               # cargo test
+make test/completions   # Bash and Zsh completion tests
+make fmt                # cargo fmt
+make check              # fmt check, clippy (native, amd64 and arm64 musl), tests, completions, cargo-deny
+make release            # static release binaries for both targets
+make dev/install        # debug build plus user units pointing at it
 ```
 
 `make check` must pass before a change is complete. It needs the
@@ -18,6 +19,10 @@ make dev/install    # debug build plus user units pointing at it
 (`rustup target add ...`) and `cargo-deny` (`cargo install --locked
 cargo-deny`). Both musl targets link with Rust's own `rust-lld`
 (`.cargo/config.toml`), so no cross C toolchain is needed.
+
+`make check` also runs `make test/completions`, which needs Bash and Zsh
+with the `zsh/zpty` module. The tests press Tab in fresh shells to exercise
+completion.
 
 `make dev/install` installs `psbox@.socket` and `psbox@.service` into
 `$XDG_CONFIG_HOME/systemd/user` with `ExecStart` pointing at
