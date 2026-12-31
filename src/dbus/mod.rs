@@ -1,48 +1,33 @@
 //! D-Bus Unix socket addresses for connections and bind mounts.
 
-use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-use percent_encoding::percent_decode;
-use zbus::address::transport::{Transport, Unix, UnixSocket};
+use zbus::address::transport::{Transport, UnixSocket};
 use zbus::connection::Builder;
-use zbus::{Address, Connection, Error, Guid, Result};
+use zbus::{Address, Connection, Error, Result};
 
-fn unix_entries(address: &str) -> impl Iterator<Item = (UnixSocket, Option<Guid<'static>>)> + '_ {
+fn unix_entries(address: &str) -> impl Iterator<Item = Address> + '_ {
     address
         .split(';')
         .filter(|entry| entry.starts_with("unix:"))
-        .filter_map(|entry| {
-            let address = entry.parse::<Address>().ok()?;
-            let Transport::Unix(unix) = address.transport() else {
-                return None;
+        .filter_map(|entry| entry.parse::<Address>().ok())
+        .filter(|entry| {
+            let Transport::Unix(unix) = entry.transport() else {
+                return false;
             };
-            // zbus parses the options but leaves Unix socket names percent-escaped.
-            let decode = |name: &OsStr| percent_decode(name.as_bytes()).collect::<Vec<_>>();
-            let socket = match unix.path() {
-                UnixSocket::File(path) => {
-                    let bytes = decode(path.as_os_str());
-                    if bytes.contains(&0) {
-                        return None;
-                    }
-                    UnixSocket::File(OsString::from_vec(bytes).into())
-                }
-                UnixSocket::Abstract(name) => UnixSocket::Abstract(OsString::from_vec(decode(name))),
-                _ => return None,
-            };
-            Some((socket, address.guid().map(Guid::to_owned)))
+            match unix.path() {
+                UnixSocket::File(path) => !path.as_os_str().as_bytes().contains(&0),
+                UnixSocket::Abstract(_) => true,
+                _ => false,
+            }
         })
 }
 
 /// Connects to the first usable Unix socket in a D-Bus address list.
 pub async fn connect(address: &str) -> Result<Connection> {
     let mut last_error = None;
-    for (socket, guid) in unix_entries(address) {
-        let mut address = Address::new(Transport::Unix(Unix::new(socket)));
-        if let Some(guid) = guid {
-            address = address.set_guid(guid)?;
-        }
+    for address in unix_entries(address) {
         match Builder::address(address).build().await {
             Ok(conn) => return Ok(conn),
             Err(err) => last_error = Some(err),
@@ -53,14 +38,24 @@ pub async fn connect(address: &str) -> Result<Connection> {
 
 /// The first filesystem socket in a D-Bus address list.
 pub fn unix_path(address: &str) -> Option<PathBuf> {
-    unix_entries(address).find_map(|(socket, _)| match socket {
-        UnixSocket::File(path) => Some(path),
-        _ => None,
+    unix_entries(address).find_map(|entry| {
+        if let Transport::Unix(unix) = entry.transport()
+            && let UnixSocket::File(path) = unix.path()
+        {
+            Some(path.clone())
+        } else {
+            None
+        }
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    use zbus::address::transport::Unix;
+
     use super::*;
 
     #[test]
@@ -68,21 +63,16 @@ mod tests {
         let guid = "0123456789abcdef0123456789abcdef";
         let address = format!(
             "tcp:host=localhost,port=42;unix:dir=/tmp;unix:path=%00not-a-file;\
-             unix:abstract=bus%00%FF;unix:guid={guid},path=/tmp/bus%3B%2C%FF;unix:path=/tmp/other"
+             unix:abstract=bus%2541%00%FF;unix:guid={guid},path=/tmp/bus%2541%3B%2C%FF;unix:path=/tmp/other"
         );
-        let path = PathBuf::from(OsString::from_vec(b"/tmp/bus;,\xff".to_vec()));
+        let path = PathBuf::from(OsString::from_vec(b"/tmp/bus%41;,\xff".to_vec()));
         let mut entries = unix_entries(&address);
+        let name = OsString::from_vec(b"bus%41\0\xff".to_vec());
         assert_eq!(
             entries.next(),
-            Some((UnixSocket::Abstract(OsString::from_vec(b"bus\0\xff".to_vec())), None))
+            Some(Address::new(Transport::Unix(Unix::new(UnixSocket::Abstract(name)))))
         );
-        assert_eq!(
-            entries.next(),
-            Some((
-                UnixSocket::File(path.clone()),
-                Some(Guid::from_static_str(guid).unwrap())
-            ))
-        );
+        assert_eq!(entries.next().unwrap().guid().unwrap().as_str(), guid);
         assert_eq!(unix_path(&address), Some(path));
     }
 }
